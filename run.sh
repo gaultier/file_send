@@ -70,6 +70,6 @@ esac
 set -x
 
 time "$CC" $CFLAGS $MODE_CFLAGS -o "$BIN" main.c
-if ! test -z "$CMD"; then
-    time "./$BIN" "$@"
+if [ -n "$CMD" ]; then
+  time "./$BIN" "$@"
 fi

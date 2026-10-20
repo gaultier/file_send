@@ -9018,6 +9018,14 @@ static void test_platform_syscall_failures(void) {
     const Error err = platform->vprotect_rw(platform, (void *)1, 4096);
     assert(ErrKindNone != err.kind);
   }
+  // An empty hostname is rejected, without copying from a null pointer.
+  {
+    Ipv4Addr addrs[1] = {0};
+    usize addrs_len = 0;
+    const Error err = platform->dns_resolve(platform, (Bytes){0}, 80, addrs,
+                                            &addrs_len, 1);
+    assert(ErrKindInvalidData == err.kind);
+  }
 
   // A page made inaccessible can be made writable again.
   {

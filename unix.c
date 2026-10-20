@@ -866,7 +866,8 @@ unix_dns_resolve(Platform *platform, Bytes hostname, u16 port,
   assert(addrs_cap > 0);
 
   const usize max_hostname_len = 255;
-  if (hostname.len > max_hostname_len) {
+  if (!hostname.data || 0 == hostname.len ||
+      hostname.len > max_hostname_len) {
     return (Error){.kind = ErrKindInvalidData};
   }
 
