@@ -10829,13 +10829,13 @@ static void test_utf8_corpus_kuhn_stress_test(void) {
   assert(ErrKindNone ==
          platform_read_file_sync(platform,
                                  bytes_from_cstr("testdata/UTF-8-test.txt"),
-                                 &arena, &input)
+                                 &arena, FileSyncClose, &input)
              .kind);
   Bytes expected = {0};
   assert(ErrKindNone == platform_read_file_sync(
                             platform,
                             bytes_from_cstr("testdata/UTF-8-test.replaced.txt"),
-                            &arena, &expected)
+                            &arena, FileSyncClose, &expected)
                             .kind);
   assert(22781 == input.len);
   assert(!utf8_is_valid(input));
@@ -10889,7 +10889,7 @@ static void test_utf8_corpus_kuhn_demo(void) {
   assert(ErrKindNone ==
          platform_read_file_sync(platform,
                                  bytes_from_cstr("testdata/UTF-8-demo.txt"),
-                                 &arena, &input)
+                                 &arena, FileSyncClose, &input)
              .kind);
   assert(14058 == input.len);
   assert(utf8_is_valid(input));

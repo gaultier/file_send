@@ -2728,11 +2728,20 @@ bytes_find_any_byte(Bytes s, const u8 *needles, usize needles_len) {
 
 // ---------- Platform: whole files, synchronously ----------
 
+typedef enum {
+  FileSyncClose,
+  // Leave the file open for the OS to close at exit: a short-lived process
+  // that opens many files saves a system call per file. Raise the limit of open
+  // files first.
+  FileSyncKeepOpen,
+} FileSyncOptions;
+
 // Read all of `path` into `arena`.
 __attribute__((unused, warn_unused_result)) static Error
 platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
-                        Bytes *dst) {
+                        FileSyncOptions opts, Bytes *dst) {
   assert(platform);
+  assert(FileSyncClose == opts || FileSyncKeepOpen == opts);
   assert(arena);
   assert(dst);
 
@@ -2773,7 +2782,8 @@ platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
     len += n;
   }
 
-  const Error err_close = platform->close(platform, fd);
+  const Error err_close = FileSyncClose == opts ? platform->close(platform, fd)
+                                                : (Error){.kind = ErrKindNone};
   if (ErrKindNone != err.kind) {
     return err;
   }
@@ -2789,8 +2799,10 @@ platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
 
 // Replace the contents of `path` with `data`, creating it if need be.
 __attribute__((unused, warn_unused_result)) static Error
-platform_write_file_sync(Platform *platform, Bytes path, Bytes data) {
+platform_write_file_sync(Platform *platform, Bytes path, Bytes data,
+                         FileSyncOptions opts) {
   assert(platform);
+  assert(FileSyncClose == opts || FileSyncKeepOpen == opts);
   assert(path.len > 0);
   assert(data.data || 0 == data.len);
 
@@ -2818,6 +2830,9 @@ platform_write_file_sync(Platform *platform, Bytes path, Bytes data) {
   }
   assert(ErrKindNone != err.kind || 0 == remaining.len);
 
+  if (FileSyncKeepOpen == opts) {
+    return err;
+  }
   const Error err_close = platform->close(platform, fd);
   if (ErrKindNone != err.kind) {
     return err;
