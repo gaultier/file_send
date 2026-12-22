@@ -3,6 +3,7 @@
 #include "lib.c"
 #include "unix.c"
 
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 
@@ -138,4 +139,25 @@ unix_process_wait_output(UnixProcess *process, Arena *arena, usize max_len,
   *dst_output = bytes_make(data, len);
   *dst_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   return (Error){.kind = ErrKindNone};
+}
+
+// Stop a child whose output is not wanted, and reap it. Nothing happens if it
+// was already reaped, so it can run on every path out.
+__attribute__((unused)) static void unix_process_abandon(UnixProcess *process) {
+  assert(process);
+  if (process->stdout_fd >= 0) {
+    (void)close(process->stdout_fd);
+    process->stdout_fd = -1;
+  }
+  if (process->pid <= 0) {
+    return;
+  }
+  (void)kill(process->pid, SIGKILL);
+  for (usize turn = 0; turn < 1000; turn++) {
+    const pid_t waited = waitpid(process->pid, NULL, 0);
+    if (!(-1 == waited && EINTR == errno)) {
+      break;
+    }
+  }
+  process->pid = 0;
 }
