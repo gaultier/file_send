@@ -187,6 +187,39 @@ http_parse_headers(Bytes src, HttpHeader *headers, usize *headers_len,
   assert(0 && "unreachable");
 }
 
+// The media type of a file, from its extension.
+__attribute__((unused, warn_unused_result)) static Bytes
+http_content_type(Bytes path) {
+  static const struct {
+    Bytes ext;
+    Bytes type;
+  } types[] = {
+      {S_INIT(".js"), S_INIT("application/javascript")},
+      {S_INIT(".gif"), S_INIT("image/gif")},
+      {S_INIT(".jpg"), S_INIT("image/jpeg")},
+      {S_INIT(".jpeg"), S_INIT("image/jpeg")},
+      {S_INIT(".ico"), S_INIT("image/vnd.microsoft.icon")},
+      {S_INIT(".png"), S_INIT("image/png")},
+      {S_INIT(".pdf"), S_INIT("application/pdf")},
+      {S_INIT(".htm"), S_INIT("text/html; charset=utf8")},
+      {S_INIT(".html"), S_INIT("text/html; charset=utf8")},
+      {S_INIT(".txt"), S_INIT("text/plain; charset=utf8")},
+      {S_INIT(".svg"), S_INIT("image/svg+xml")},
+      {S_INIT(".css"), S_INIT("text/css; charset=utf-8")},
+      {S_INIT(".mp4"), S_INIT("video/mp4")},
+      {S_INIT(".webm"), S_INIT("video/webm")},
+      {S_INIT(".json"), S_INIT("application/json")},
+      {S_INIT(".xml"), S_INIT("application/xml")},
+  };
+  const Bytes ext = path_get_ext(path, PATH_SEPARATOR_UNIX);
+  for (usize i = 0; i < ARRAY_LEN(types); i++) {
+    if (bytes_eq(ext, types[i].ext)) {
+      return types[i].type;
+    }
+  }
+  return S("text/plain; charset=utf8");
+}
+
 // ---------- Server ----------
 
 typedef struct HttpServer HttpServer;

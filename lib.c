@@ -16,6 +16,7 @@
 #endif
 
 #define min(a, b) (((a) < (b)) ? (a) : (b))
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 #define assert(e)                                                              \
   (__builtin_expect(!(e), 0) ? (fprintf(stderr, "%s:%s:%d:%s\n", __func__,     \
@@ -278,6 +279,13 @@ typedef struct {
   usize len;
   u8 *data;
 } Bytes;
+
+// A `Bytes` from a string literal, in an expression.
+#define S(cstr) ((Bytes){.data = (u8 *)(cstr), .len = sizeof(cstr) - 1})
+// The same, as the initializer of a constant.
+#define S_INIT(cstr) {.data = (u8 *)(cstr), .len = sizeof(cstr) - 1}
+// For `%.*s`.
+#define BYTES_FMT(b) (i32)(b).len, (const char *)(b).data
 
 __attribute__((warn_unused_result)) static bool bytes_is_empty(Bytes s) {
   return NULL == s.data || 0 == s.len;
@@ -3038,4 +3046,204 @@ sb_bytes(const Sb *sb) {
   assert(sb);
   assert(sb->len <= sb->cap);
   return bytes_make(sb->data, sb->len);
+}
+
+// ---------- Bytes: copies ----------
+
+// A copy of `s` ending with a zero, for APIs that want C strings. It lives as
+// long as `arena`.
+__attribute__((unused, warn_unused_result)) static char *
+bytes_to_cstr(Bytes s, Arena *arena) {
+  assert(arena);
+  assert(!bytes_contains_byte(s, 0));
+
+  Sb sb = sb_make(arena, s.len + 1);
+  sb_append(&sb, s);
+  sb_append_byte(&sb, 0);
+  assert(sb.len == s.len + 1);
+  return (char *)sb.data;
+}
+
+__attribute__((unused, warn_unused_result)) static Bytes
+bytes_clone(Bytes s, Arena *arena) {
+  assert(arena);
+  if (0 == s.len) {
+    return (Bytes){0};
+  }
+  u8 *const data = arena_alloc(arena, 1, 1, s.len);
+  assert(data && "oom");
+  memcpy(data, s.data, s.len);
+  return bytes_make(data, s.len);
+}
+
+__attribute__((unused, warn_unused_result)) static Bytes *
+bytes_array_clone(const Bytes *src, usize len, Arena *arena) {
+  assert(arena);
+  assert(src || 0 == len);
+  Bytes *const res = arena_alloc(arena, 8, sizeof(Bytes), len + 1);
+  assert(res && "oom");
+  for (usize i = 0; i < len; i++) {
+    res[i] = bytes_clone(src[i], arena);
+  }
+  return res;
+}
+
+// ---------- Encoding ----------
+
+__attribute__((unused, warn_unused_result)) static bool
+hex_digit_value(u8 c, u8 *dst) {
+  assert(dst);
+  if (c >= '0' && c <= '9') {
+    *dst = (u8)(c - '0');
+    return true;
+  }
+  if (c >= 'a' && c <= 'f') {
+    *dst = (u8)(c - 'a' + 10);
+    return true;
+  }
+  return false;
+}
+
+static const u8 HTML_SPECIALS[] = {'&', '<', '>', '"', '\''};
+
+// Escape `&`, `<`, `>`, `"`, and `'` if asked, into `sb`. The runs between them
+// are copied as they are.
+__attribute__((unused)) static void
+sb_append_html_escaped(Sb *sb, Bytes s, bool escape_single_quote) {
+  assert(sb);
+
+  const usize len_before = sb->len;
+  const usize needles_len = escape_single_quote ? 5 : 4;
+
+  Bytes rest = s;
+  // Each turn consumes at least one byte, or ends.
+  for (usize turn = 0; turn <= s.len; turn++) {
+    const Find find = bytes_find_any_byte(rest, HTML_SPECIALS, needles_len);
+    if (!find.found) {
+      sb_append(sb, rest);
+      break;
+    }
+    sb_append(sb, bytes_take(rest, find.idx));
+    switch (rest.data[find.idx]) {
+    case '&':
+      sb_append(sb, S("&amp;"));
+      break;
+    case '<':
+      sb_append(sb, S("&lt;"));
+      break;
+    case '>':
+      sb_append(sb, S("&gt;"));
+      break;
+    case '"':
+      sb_append(sb, S("&quot;"));
+      break;
+    case '\'':
+      sb_append(sb, S("&#39;"));
+      break;
+    default:
+      assert(0 && "unreachable");
+    }
+    bytes_advance(&rest, find.idx + 1);
+  }
+
+  // Escaping only grows the text, and nothing that opens or closes a tag or an
+  // attribute survives it.
+  const Bytes appended = bytes_subslice(sb_bytes(sb), len_before, sb->len);
+  assert(appended.len >= s.len);
+  assert(!bytes_find_any_byte(appended, HTML_SPECIALS + 1, 3).found);
+  assert(!escape_single_quote || !bytes_contains_byte(appended, '\''));
+}
+
+__attribute__((unused, warn_unused_result)) static Bytes
+html_escape(Bytes s, bool escape_single_quote, Arena *arena) {
+  assert(arena);
+
+  Sb sb = sb_make(arena, s.len + s.len / 8 + 1);
+  sb_append_html_escaped(&sb, s, escape_single_quote);
+
+  assert(sb.len >= s.len);
+  return sb_bytes(&sb);
+}
+
+// A JSON string: quotes, backslashes and control characters escaped.
+__attribute__((unused)) static void sb_append_json_string(Sb *sb, Bytes s) {
+  assert(sb);
+  assert(utf8_is_valid(s));
+  const usize len_before = sb->len;
+
+  sb_append_byte(sb, '"');
+  usize run_start = 0;
+  for (usize i = 0; i < s.len; i++) {
+    const u8 c = s.data[i];
+    if (c >= 0x20 && '"' != c && '\\' != c) {
+      continue;
+    }
+    sb_append(sb, bytes_subslice(s, run_start, i));
+    run_start = i + 1;
+    switch (c) {
+    case '"':
+      sb_append(sb, S("\\\""));
+      break;
+    case '\\':
+      sb_append(sb, S("\\\\"));
+      break;
+    case '\n':
+      sb_append(sb, S("\\n"));
+      break;
+    case '\r':
+      sb_append(sb, S("\\r"));
+      break;
+    case '\t':
+      sb_append(sb, S("\\t"));
+      break;
+    default: {
+      const Bytes hex = S("0123456789abcdef");
+      sb_append(sb, S("\\u00"));
+      sb_append_byte(sb, hex.data[c >> 4]);
+      sb_append_byte(sb, hex.data[c & 15]);
+    }
+    }
+  }
+  sb_append(sb, bytes_subslice(s, run_start, s.len));
+  sb_append_byte(sb, '"');
+
+  assert(sb->len >= len_before + s.len + 2);
+}
+
+// Decode the `%XX` escapes of a URL, in either case. False when malformed, not
+// UTF-8, or with a zero byte.
+__attribute__((unused, warn_unused_result)) static bool
+percent_decode(Bytes s, Arena *arena, Bytes *dst) {
+  assert(arena);
+  assert(dst);
+
+  Sb sb = sb_make(arena, s.len);
+  for (usize i = 0; i < s.len;) {
+    const usize i_before = i;
+    if ('%' != s.data[i]) {
+      sb_append_byte(&sb, s.data[i]);
+      i += 1;
+    } else {
+      // Two digits, in either case.
+      u8 high = 0;
+      u8 low = 0;
+      if (i + 2 >= s.len ||
+          !hex_digit_value(char_ascii_to_lower(s.data[i + 1]), &high) ||
+          !hex_digit_value(char_ascii_to_lower(s.data[i + 2]), &low)) {
+        return false;
+      }
+      sb_append_byte(&sb, (u8)(high << 4 | low));
+      i += 3;
+    }
+    // The cursor always advances.
+    assert(i > i_before);
+  }
+  const Bytes res = sb_bytes(&sb);
+  // An escape is three bytes in and one out: decoding only shrinks.
+  assert(res.len <= s.len);
+  if (!utf8_is_valid(res) || bytes_contains_byte(res, 0)) {
+    return false;
+  }
+  *dst = res;
+  return true;
 }

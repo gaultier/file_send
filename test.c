@@ -8619,6 +8619,48 @@ static void test_watch_write_file(const char *dir, const char *name,
   assert(0 == close(fd));
 }
 
+static void test_encoding(void) {
+  Arena arena = {0};
+  assert(ErrKindNone == arena_init_valloc(env_platform_make(), 1 * MiB,
+                                          ARENA_OPTS_NONE, &arena)
+                            .kind);
+
+  u8 digit = 0;
+  assert(hex_digit_value('7', &digit) && 7 == digit);
+  assert(hex_digit_value('f', &digit) && 15 == digit);
+  assert(!hex_digit_value('F', &digit));
+  assert(!hex_digit_value('g', &digit));
+
+  assert(bytes_eq(
+      html_escape(bytes_from_cstr("<a href=\"x\">&'</a>"), true, &arena),
+      bytes_from_cstr("&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;")));
+  assert(bytes_eq(html_escape(bytes_from_cstr("it's"), false, &arena),
+                  bytes_from_cstr("it's")));
+
+  Sb sb = sb_make(&arena, 64);
+  sb_append_json_string(&sb, bytes_from_cstr("a\"b\\c\n\x01\xc3\xa9"));
+  assert(bytes_eq(sb_bytes(&sb),
+                  bytes_from_cstr("\"a\\\"b\\\\c\\n\\u0001\xc3\xa9\"")));
+
+  Bytes out = {0};
+  assert(percent_decode(bytes_from_cstr("a%20b%C3%a9"), &arena, &out));
+  assert(bytes_eq(out, bytes_from_cstr("a b\xc3\xa9")));
+  assert(!percent_decode(bytes_from_cstr("%zz"), &arena, &out));
+  assert(!percent_decode(bytes_from_cstr("%2"), &arena, &out));
+  assert(!percent_decode(bytes_from_cstr("%ff"), &arena, &out));
+  assert(!percent_decode(bytes_from_cstr("%00"), &arena, &out));
+
+  const Bytes original = bytes_from_cstr("abc");
+  const Bytes copy = bytes_clone(original, &arena);
+  assert(bytes_eq(copy, original) && copy.data != original.data);
+  assert(0 == strcmp("abc", bytes_to_cstr(original, &arena)));
+
+  assert(bytes_eq(http_content_type(bytes_from_cstr("/a/b.html")),
+                  bytes_from_cstr("text/html; charset=utf8")));
+  assert(bytes_eq(http_content_type(bytes_from_cstr("/a.b/c")),
+                  bytes_from_cstr("text/plain; charset=utf8")));
+}
+
 static void test_fnv1a(void) {
   // From the reference test vectors.
   assert(0xcbf29ce484222325ULL == fnv1a(FNV1A_OFFSET, bytes_from_cstr("")));
@@ -11112,6 +11154,7 @@ static void test(const char *filter) {
       {"platform_open_errors", test_platform_open_errors},
       {"platform_watch", test_platform_watch},
       {"fnv1a", test_fnv1a},
+      {"encoding", test_encoding},
       {"platform_file_round_trip", test_platform_file_round_trip},
       {"platform_sync", test_platform_sync},
       {"torrent_gen_torrent_file_data_oom",
