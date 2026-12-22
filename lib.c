@@ -3327,3 +3327,89 @@ percent_decode(Bytes s, Arena *arena, Bytes *dst) {
   *dst = res;
   return true;
 }
+
+// ---------- Dates ----------
+
+// Days since 1970-01-01 of a date of the proleptic Gregorian calendar.
+__attribute__((unused, warn_unused_result)) static i64
+days_from_civil(i64 year, u32 month, u32 day) {
+  assert(month >= 1 && month <= 12);
+  assert(day >= 1 && day <= 31);
+  const i64 y = month <= 2 ? year - 1 : year;
+  const i64 era = (y >= 0 ? y : y - 399) / 400;
+  const i64 year_of_era = y - era * 400;
+  const i64 day_of_year =
+      (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+  const i64 day_of_era =
+      year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+  return era * 146097 + day_of_era - 719468;
+}
+
+__attribute__((warn_unused_result)) static bool
+iso8601_digits(Bytes s, usize start, usize len, u32 *dst) {
+  assert(len > 0 && len <= 4);
+  assert(dst);
+  if (start + len > s.len) {
+    return false;
+  }
+  u32 res = 0;
+  for (usize i = start; i < start + len; i++) {
+    if (s.data[i] < '0' || s.data[i] > '9') {
+      return false;
+    }
+    res = res * 10 + (u32)(s.data[i] - '0');
+  }
+  *dst = res;
+  return true;
+}
+
+// The instant of `YYYY-MM-DDTHH:MM:SS` then `Z` or `+HH:MM` or `-HH:MM`, as
+// git's `%aI` writes it, in seconds since 1970-01-01T00:00:00Z.
+__attribute__((unused, warn_unused_result)) static bool
+iso8601_to_unix_seconds(Bytes s, i64 *dst) {
+  assert(dst);
+  if (!(20 == s.len || 25 == s.len) || '-' != s.data[4] || '-' != s.data[7] ||
+      'T' != s.data[10] || ':' != s.data[13] || ':' != s.data[16]) {
+    return false;
+  }
+  u32 year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  if (!iso8601_digits(s, 0, 4, &year) || !iso8601_digits(s, 5, 2, &month) ||
+      !iso8601_digits(s, 8, 2, &day) || !iso8601_digits(s, 11, 2, &hour) ||
+      !iso8601_digits(s, 14, 2, &minute) ||
+      !iso8601_digits(s, 17, 2, &second)) {
+    return false;
+  }
+  static const u8 days_in_month[] = {31, 29, 31, 30, 31, 30,
+                                     31, 31, 30, 31, 30, 31};
+  if (month < 1 || month > 12 || day < 1 || day > days_in_month[month - 1] ||
+      hour > 23 || minute > 59 || second > 60) {
+    return false;
+  }
+  const bool leap = 0 == year % 4 && (0 != year % 100 || 0 == year % 400);
+  if (2 == month && 29 == day && !leap) {
+    return false;
+  }
+
+  i64 offset = 0;
+  if (20 == s.len) {
+    if ('Z' != s.data[19]) {
+      return false;
+    }
+  } else {
+    u32 offset_hour = 0, offset_minute = 0;
+    if (!('+' == s.data[19] || '-' == s.data[19]) || ':' != s.data[22] ||
+        !iso8601_digits(s, 20, 2, &offset_hour) ||
+        !iso8601_digits(s, 23, 2, &offset_minute) || offset_hour > 23 ||
+        offset_minute > 59) {
+      return false;
+    }
+    offset = (i64)offset_hour * 3600 + (i64)offset_minute * 60;
+    if ('-' == s.data[19]) {
+      offset = -offset;
+    }
+  }
+
+  *dst = days_from_civil(year, month, day) * 86400 + (i64)hour * 3600 +
+         (i64)minute * 60 + (i64)second - offset;
+  return true;
+}

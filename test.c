@@ -8731,6 +8731,46 @@ static void test_platform_open_beneath(void) {
   assert(0 == rel.len);
 }
 
+static void test_iso8601(void) {
+  assert(0 == days_from_civil(1970, 1, 1));
+  assert(-1 == days_from_civil(1969, 12, 31));
+  assert(11017 == days_from_civil(2000, 3, 1));
+
+  i64 t = 0;
+  assert(iso8601_to_unix_seconds(S("1970-01-01T00:00:00Z"), &t) && 0 == t);
+  assert(iso8601_to_unix_seconds(S("2024-10-31T16:09:02+01:00"), &t));
+  assert(1730387342 == t);
+  assert(iso8601_to_unix_seconds(S("2024-10-31T15:09:02Z"), &t));
+  assert(1730387342 == t);
+  assert(iso8601_to_unix_seconds(S("2024-10-31T11:09:02-04:00"), &t));
+  assert(1730387342 == t);
+  assert(iso8601_to_unix_seconds(S("2024-02-29T00:00:00Z"), &t));
+
+  // Later in time, earlier as text.
+  i64 a = 0, b = 0;
+  assert(iso8601_to_unix_seconds(S("2025-05-01T10:00:00+02:00"), &a));
+  assert(iso8601_to_unix_seconds(S("2025-05-01T09:00:00Z"), &b));
+  assert(a < b);
+
+  const Bytes invalid[] = {
+      S(""),
+      S("2024-10-31"),
+      S("2024-10-31T16:09:02"),
+      S("2024-10-31T16:09:02+0100"),
+      S("2024-10-31 16:09:02Z"),
+      S("2024-13-01T00:00:00Z"),
+      S("2023-02-29T00:00:00Z"),
+      S("2024-04-31T00:00:00Z"),
+      S("2024-10-31T24:00:00Z"),
+      S("2024-10-31T16:09:02+01:60"),
+      S("2024-1a-31T16:09:02Z"),
+      S("2024-10-31T16:09:02Y"),
+  };
+  for (usize i = 0; i < ARRAY_LEN(invalid); i++) {
+    assert(!iso8601_to_unix_seconds(invalid[i], &t));
+  }
+}
+
 static void test_fnv1a(void) {
   // From the reference test vectors.
   assert(0xcbf29ce484222325ULL == fnv1a(FNV1A_OFFSET, bytes_from_cstr("")));
@@ -11224,6 +11264,7 @@ static void test(const char *filter) {
       {"platform_open_errors", test_platform_open_errors},
       {"platform_watch", test_platform_watch},
       {"fnv1a", test_fnv1a},
+      {"iso8601", test_iso8601},
       {"platform_open_beneath", test_platform_open_beneath},
       {"encoding", test_encoding},
       {"platform_file_round_trip", test_platform_file_round_trip},
