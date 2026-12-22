@@ -2296,3 +2296,341 @@ __attribute__((warn_unused_result)) static Error tlv_read(Bytes src, Tlv *dst,
 
   return (Error){0};
 }
+
+// ---------- Arena: growing in place ----------
+
+// Grow `ptr`, the last allocation of `arena`, from `old_len` to `new_len`
+// bytes without moving it. False, and the arena untouched, if `ptr` is not the
+// last allocation or there is no room. Only for an arena without guard pages.
+__attribute__((unused, warn_unused_result)) static bool
+arena_extend_last(Arena *arena, void *ptr, usize old_len, usize new_len) {
+  assert(arena);
+  assert(arena->start);
+  assert(arena->start <= arena->end);
+  assert(0 == (arena->opts & ARENA_OPTS_ALLOC_SANDWICHED_BY_GUARD_PAGES));
+  assert(ptr);
+  assert(old_len <= new_len);
+
+  if ((u8 *)ptr + old_len != arena->start) {
+    return false;
+  }
+  const usize extra = new_len - old_len;
+  if (extra > (usize)(arena->end - arena->start)) {
+    return false;
+  }
+
+  arena->start += extra;
+  assert(arena->start <= arena->end);
+  assert((u8 *)ptr + new_len == arena->start);
+  return true;
+}
+
+// ---------- Text ----------
+
+// Is `s` well formed UTF-8: no overlong forms, no surrogates, nothing past
+// U+10FFFF, no truncated sequence.
+__attribute__((unused, warn_unused_result)) static bool utf8_is_valid(Bytes s) {
+  if (bytes_is_empty(s)) {
+    return true;
+  }
+  assert(s.data);
+
+  usize i = 0;
+  // Each turn consumes at least one byte.
+  for (usize turn = 0; turn < s.len; turn++) {
+    if (i >= s.len) {
+      break;
+    }
+
+    // ASCII fast path, 8 bytes at a time.
+    if (i + 8 <= s.len) {
+      u64 word = 0;
+      memcpy(&word, s.data + i, sizeof(word));
+      if (0 == (word & 0x8080808080808080ULL)) {
+        i += 8;
+        continue;
+      }
+    }
+
+    const u8 c = s.data[i];
+    if (c < 0x80) {
+      i += 1;
+      continue;
+    }
+
+    usize len = 0;
+    u8 lo = 0x80;
+    u8 hi = 0xbf;
+    if (c >= 0xc2 && c <= 0xdf) {
+      len = 2;
+    } else if (c == 0xe0) {
+      len = 3;
+      lo = 0xa0;
+    } else if (c >= 0xe1 && c <= 0xec) {
+      len = 3;
+    } else if (c == 0xed) {
+      len = 3;
+      hi = 0x9f;
+    } else if (c >= 0xee && c <= 0xef) {
+      len = 3;
+    } else if (c == 0xf0) {
+      len = 4;
+      lo = 0x90;
+    } else if (c >= 0xf1 && c <= 0xf3) {
+      len = 4;
+    } else if (c == 0xf4) {
+      len = 4;
+      hi = 0x8f;
+    } else {
+      return false;
+    }
+
+    if (i + len > s.len) {
+      return false;
+    }
+    // Only the second byte has a narrower range.
+    if (s.data[i + 1] < lo || s.data[i + 1] > hi) {
+      return false;
+    }
+    for (usize j = 2; j < len; j++) {
+      if (0x80 != (s.data[i + j] & 0xc0)) {
+        return false;
+      }
+    }
+    i += len;
+  }
+  assert(i == s.len);
+
+  return true;
+}
+
+__attribute__((unused, warn_unused_result)) static bool
+char_is_ascii_whitespace(u8 c) {
+  return ' ' == c || '\t' == c || '\n' == c || '\r' == c || '\f' == c;
+}
+
+__attribute__((unused, warn_unused_result)) static bool
+char_is_ascii_alphabetic(u8 c) {
+  return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
+}
+
+__attribute__((unused, warn_unused_result)) static u8 char_ascii_to_lower(u8 c) {
+  return ('A' <= c && c <= 'Z') ? (u8)(c + ('a' - 'A')) : c;
+}
+
+// Rust's `trim_ascii`.
+__attribute__((unused, warn_unused_result)) static Bytes
+bytes_trim_ascii_whitespace(Bytes s) {
+  const usize len = s.len;
+  for (usize i = 0; i < len && s.len > 0; i++) {
+    if (!char_is_ascii_whitespace(s.data[0])) {
+      break;
+    }
+    bytes_advance(&s, 1);
+  }
+  for (usize i = 0; i < len && s.len > 0; i++) {
+    if (!char_is_ascii_whitespace(s.data[s.len - 1])) {
+      break;
+    }
+    s.len -= 1;
+  }
+
+  assert(0 == s.len || !char_is_ascii_whitespace(s.data[0]));
+  assert(0 == s.len || !char_is_ascii_whitespace(s.data[s.len - 1]));
+  return s;
+}
+
+// Rust's `str::lines`: split on `\n`, drop one `\r` before it, and yield no
+// empty last line for a trailing `\n`. False when there is no line left.
+__attribute__((unused, warn_unused_result)) static bool
+bytes_next_line(Bytes *rest, Bytes *line) {
+  assert(rest);
+  assert(line);
+
+  if (0 == rest->len) {
+    return false;
+  }
+  assert(rest->data);
+
+  const u8 *const nl = memchr(rest->data, '\n', rest->len);
+  const usize line_len = nl ? (usize)(nl - rest->data) : rest->len;
+  *line = bytes_make(rest->data, line_len);
+  bytes_advance(rest, nl ? line_len + 1 : line_len);
+
+  if (line->len > 0 && '\r' == line->data[line->len - 1]) {
+    line->len -= 1;
+  }
+  assert(!bytes_contains_byte(*line, '\n'));
+  return true;
+}
+
+__attribute__((unused, warn_unused_result)) static bool
+bytes_ends_with(Bytes s, Bytes suffix) {
+  if (s.len < suffix.len) {
+    return false;
+  }
+  return bytes_eq(suffix, bytes_subslice(s, s.len - suffix.len, s.len));
+}
+
+// Byte wise order, like `memcmp`, a prefix first.
+__attribute__((unused, warn_unused_result)) static i32 bytes_order(Bytes a,
+                                                                  Bytes b) {
+  const usize len = min(a.len, b.len);
+  if (len > 0) {
+    const i32 res = memcmp(a.data, b.data, len);
+    if (0 != res) {
+      return res;
+    }
+  }
+  return (a.len > b.len) - (a.len < b.len);
+}
+
+__attribute__((unused, warn_unused_result)) static bool
+bytes_eq_ascii_case_insensitive(Bytes a, Bytes b) {
+  if (a.len != b.len) {
+    return false;
+  }
+  for (usize i = 0; i < a.len; i++) {
+    if (char_ascii_to_lower(a.data[i]) != char_ascii_to_lower(b.data[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The index of the first byte of `s` that is one of `needles`. Looks at 8
+// bytes at a time: `x` has a zero byte where the word has the needle, and
+// `(x - 0x01..) & ~x & 0x80..` sets the high bit of the first zero byte. Later
+// bits may be false positives, so only the lowest one is used.
+__attribute__((unused, warn_unused_result)) static Find
+bytes_find_any_byte(Bytes s, const u8 *needles, usize needles_len) {
+  assert(needles);
+  assert(needles_len > 0);
+  assert(needles_len <= 8);
+
+  const u64 lo = 0x0101010101010101ULL;
+  const u64 hi = 0x8080808080808080ULL;
+
+  usize i = 0;
+  for (; i + 8 <= s.len; i += 8) {
+    u64 word = 0;
+    memcpy(&word, s.data + i, sizeof(word));
+    // Little endian order, so that the lowest set bit is the first byte.
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    word = __builtin_bswap64(word);
+#endif
+    u64 found = 0;
+    for (usize j = 0; j < needles_len; j++) {
+      const u64 x = word ^ (lo * needles[j]);
+      found |= (x - lo) & ~x & hi;
+    }
+    if (0 != found) {
+      const usize idx = i + (usize)__builtin_ctzll(found) / 8;
+      assert(idx < s.len);
+      assert(NULL != memchr(needles, s.data[idx], needles_len));
+      return (Find){.found = true, .idx = idx};
+    }
+  }
+  for (; i < s.len; i++) {
+    if (NULL != memchr(needles, s.data[i], needles_len)) {
+      return (Find){.found = true, .idx = i};
+    }
+  }
+
+  return (Find){0};
+}
+
+// ---------- Platform: whole files, synchronously ----------
+
+// Read all of `path` into `arena`.
+__attribute__((unused, warn_unused_result)) static Error
+platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
+                        Bytes *dst) {
+  assert(platform);
+  assert(arena);
+  assert(dst);
+
+  i32 fd = -1;
+  Error err = platform->open(platform, path, FileOpenOptionsReadOnly, &fd);
+  if (ErrKindNone != err.kind) {
+    return err;
+  }
+  assert(fd >= 0);
+
+  usize size = 0;
+  err = platform->file_size(platform, fd, &size);
+  u8 *data = NULL;
+  if (ErrKindNone == err.kind && size > 0) {
+    data = arena_alloc(arena, 1, 1, size);
+    if (!data) {
+      err = (Error){.kind = ErrKindOOM};
+    }
+  }
+
+  usize len = 0;
+  // Each turn reads at least one byte, or ends. A file that shrank under us is
+  // read short; one that grew is read up to its size at `fstat`.
+  for (usize turn = 0; turn < size && ErrKindNone == err.kind; turn++) {
+    if (len == size) {
+      break;
+    }
+    usize n = 0;
+    err = platform->read(platform, fd, bytes_make(data + len, size - len), &n);
+    if (ErrKindInterrupted == err.kind) {
+      err = (Error){.kind = ErrKindNone};
+      continue;
+    }
+    if (ErrKindNone != err.kind || 0 == n) {
+      break;
+    }
+    assert(n <= size - len);
+    len += n;
+  }
+
+  const Error err_close = platform->close(platform, fd);
+  if (ErrKindNone != err.kind) {
+    return err;
+  }
+  if (ErrKindNone != err_close.kind) {
+    return err_close;
+  }
+
+  *dst = bytes_make(data, len);
+  return (Error){.kind = ErrKindNone};
+}
+
+// Replace the contents of `path` with `data`, creating it if need be.
+__attribute__((unused, warn_unused_result)) static Error
+platform_write_file_sync(Platform *platform, Bytes path, Bytes data) {
+  assert(platform);
+
+  i32 fd = -1;
+  Error err = platform->open(platform, path,
+                             FileOpenOptionsWriteOnly | FileOpenOptionsCreate |
+                                 FileOpenOptionsTruncate,
+                             &fd);
+  if (ErrKindNone != err.kind) {
+    return err;
+  }
+  assert(fd >= 0);
+
+  Bytes remaining = data;
+  // Each turn writes at least one byte, or fails.
+  for (usize turn = 0; turn <= data.len; turn++) {
+    if (0 == remaining.len) {
+      break;
+    }
+    err = platform_write_all(platform, fd, &remaining);
+    if (ErrKindInterrupted != err.kind) {
+      break;
+    }
+    err = (Error){.kind = ErrKindNone};
+  }
+  assert(ErrKindNone != err.kind || 0 == remaining.len);
+
+  const Error err_close = platform->close(platform, fd);
+  if (ErrKindNone != err.kind) {
+    return err;
+  }
+  return err_close;
+}
