@@ -2325,84 +2325,204 @@ arena_extend_last(Arena *arena, void *ptr, usize old_len, usize new_len) {
   return true;
 }
 
-// ---------- Text ----------
+// ---------- Unicode: UTF-8 ----------
 
-// Is `s` well formed UTF-8: no overlong forms, no surrogates, nothing past
-// U+10FFFF, no truncated sequence.
-__attribute__((unused, warn_unused_result)) static bool utf8_is_valid(Bytes s) {
-  if (bytes_is_empty(s)) {
-    return true;
-  }
+#define UNICODE_MAX 0x10ffff
+#define UNICODE_REPLACEMENT 0xfffd
+#define UTF8_LEN_MAX 4
+
+// One character decoded from UTF-8, or one malformed sequence.
+typedef struct {
+  // `UNICODE_REPLACEMENT` when not `valid`.
+  u32 codepoint;
+  // Bytes taken from the input: 1 to 4. For a malformed sequence, its maximal
+  // subpart: what a decoder replaces with one U+FFFD (Unicode 15, 3.9).
+  u8 len;
+  bool valid;
+} Utf8Char;
+
+__attribute__((unused, warn_unused_result)) static bool
+utf8_is_continuation(u8 c) {
+  return 0x80 == (c & 0xc0);
+}
+
+// Decode the character at the start of `s`, which is not empty. Plain code, one
+// byte at a time, after Table 3-7 of the Unicode standard: no overlong form, no
+// surrogate, nothing past U+10FFFF.
+__attribute__((unused, warn_unused_result)) static Utf8Char
+utf8_decode(Bytes s) {
+  assert(s.len > 0);
   assert(s.data);
 
-  usize i = 0;
-  // Each turn consumes at least one byte.
-  for (usize turn = 0; turn < s.len; turn++) {
-    if (i >= s.len) {
+  const u8 c = s.data[0];
+  if (c < 0x80) {
+    return (Utf8Char){.codepoint = c, .len = 1, .valid = true};
+  }
+
+  // The length the first byte announces, and the range of the second byte.
+  u8 len = 0;
+  u8 lo = 0x80;
+  u8 hi = 0xbf;
+  if (c >= 0xc2 && c <= 0xdf) {
+    len = 2;
+  } else if (0xe0 == c) {
+    len = 3;
+    lo = 0xa0;
+  } else if ((c >= 0xe1 && c <= 0xec) || 0xee == c || 0xef == c) {
+    len = 3;
+  } else if (0xed == c) {
+    len = 3;
+    hi = 0x9f;
+  } else if (0xf0 == c) {
+    len = 4;
+    lo = 0x90;
+  } else if (c >= 0xf1 && c <= 0xf3) {
+    len = 4;
+  } else if (0xf4 == c) {
+    len = 4;
+    hi = 0x8f;
+  } else {
+    // A continuation byte, `C0`, `C1`, or `F5` and up: never a start.
+    return (Utf8Char){.codepoint = UNICODE_REPLACEMENT, .len = 1};
+  }
+  assert(len >= 2);
+  assert(len <= UTF8_LEN_MAX);
+
+  u32 codepoint = c & (0x7fu >> len);
+  u8 taken = 1;
+  for (; taken < len; taken++) {
+    if (taken >= s.len) {
       break;
     }
-
-    // ASCII fast path, 8 bytes at a time.
-    if (i + 8 <= s.len) {
-      u64 word = 0;
-      memcpy(&word, s.data + i, sizeof(word));
-      if (0 == (word & 0x8080808080808080ULL)) {
-        i += 8;
-        continue;
-      }
+    const u8 b = s.data[taken];
+    const u8 b_lo = 1 == taken ? lo : 0x80;
+    const u8 b_hi = 1 == taken ? hi : 0xbf;
+    if (b < b_lo || b > b_hi) {
+      break;
     }
-
-    const u8 c = s.data[i];
-    if (c < 0x80) {
-      i += 1;
-      continue;
-    }
-
-    usize len = 0;
-    u8 lo = 0x80;
-    u8 hi = 0xbf;
-    if (c >= 0xc2 && c <= 0xdf) {
-      len = 2;
-    } else if (c == 0xe0) {
-      len = 3;
-      lo = 0xa0;
-    } else if (c >= 0xe1 && c <= 0xec) {
-      len = 3;
-    } else if (c == 0xed) {
-      len = 3;
-      hi = 0x9f;
-    } else if (c >= 0xee && c <= 0xef) {
-      len = 3;
-    } else if (c == 0xf0) {
-      len = 4;
-      lo = 0x90;
-    } else if (c >= 0xf1 && c <= 0xf3) {
-      len = 4;
-    } else if (c == 0xf4) {
-      len = 4;
-      hi = 0x8f;
-    } else {
-      return false;
-    }
-
-    if (i + len > s.len) {
-      return false;
-    }
-    // Only the second byte has a narrower range.
-    if (s.data[i + 1] < lo || s.data[i + 1] > hi) {
-      return false;
-    }
-    for (usize j = 2; j < len; j++) {
-      if (0x80 != (s.data[i + j] & 0xc0)) {
-        return false;
-      }
-    }
-    i += len;
+    codepoint = (codepoint << 6) | (b & 0x3fu);
   }
-  assert(i == s.len);
+  assert(taken >= 1);
+  assert(taken <= len);
 
+  if (taken < len) {
+    // The bytes so far are the maximal subpart.
+    return (Utf8Char){.codepoint = UNICODE_REPLACEMENT, .len = taken};
+  }
+
+  // The ranges above exclude every invalid value.
+  assert(codepoint >= 0x80);
+  assert(codepoint <= UNICODE_MAX);
+  assert(!(codepoint >= 0xd800 && codepoint <= 0xdfff));
+  assert(len == (codepoint < 0x800 ? 2 : codepoint < 0x10000 ? 3 : 4));
+  return (Utf8Char){.codepoint = codepoint, .len = len, .valid = true};
+}
+
+// Decode the next character of `*rest` and advance past it. False when
+// `*rest` is empty.
+__attribute__((unused, warn_unused_result)) static bool
+utf8_next(Bytes *rest, Utf8Char *dst) {
+  assert(rest);
+  assert(dst);
+
+  if (0 == rest->len) {
+    return false;
+  }
+  const usize len_before = rest->len;
+
+  *dst = utf8_decode(*rest);
+  assert(dst->len >= 1);
+  assert(dst->len <= rest->len);
+  bytes_advance(rest, dst->len);
+
+  assert(rest->len < len_before);
   return true;
 }
+
+// Decode the character that ends `s`, which is not empty. For valid UTF-8 this
+// is its last character. Otherwise a malformed sequence that ends `s`: the one
+// forward decoding would see if it started there, or else the last byte.
+__attribute__((unused, warn_unused_result)) static Utf8Char
+utf8_decode_last(Bytes s) {
+  assert(s.len > 0);
+  assert(s.data);
+
+  // The start is at most 3 continuation bytes back.
+  usize start = s.len - 1;
+  for (usize i = 0; i < UTF8_LEN_MAX - 1; i++) {
+    if (0 == start || !utf8_is_continuation(s.data[start])) {
+      break;
+    }
+    start -= 1;
+  }
+  assert(start < s.len);
+  assert(s.len - start <= UTF8_LEN_MAX);
+
+  const Utf8Char res = utf8_decode(bytes_subslice(s, start, s.len));
+  if (start + res.len != s.len) {
+    // Not one character up to the end: the last byte alone is malformed.
+    return (Utf8Char){.codepoint = UNICODE_REPLACEMENT, .len = 1};
+  }
+
+  assert(res.len >= 1);
+  assert(res.len <= UTF8_LEN_MAX);
+  return res;
+}
+
+// Encode `codepoint`, a Unicode scalar value, into `dst`. Returns its length.
+__attribute__((unused, warn_unused_result)) static u8
+utf8_encode(u32 codepoint, u8 dst[UTF8_LEN_MAX]) {
+  assert(dst);
+  assert(codepoint <= UNICODE_MAX);
+  assert(!(codepoint >= 0xd800 && codepoint <= 0xdfff));
+
+  u8 len = 0;
+  if (codepoint < 0x80) {
+    dst[0] = (u8)codepoint;
+    len = 1;
+  } else if (codepoint < 0x800) {
+    dst[0] = (u8)(0xc0 | (codepoint >> 6));
+    dst[1] = (u8)(0x80 | (codepoint & 0x3f));
+    len = 2;
+  } else if (codepoint < 0x10000) {
+    dst[0] = (u8)(0xe0 | (codepoint >> 12));
+    dst[1] = (u8)(0x80 | ((codepoint >> 6) & 0x3f));
+    dst[2] = (u8)(0x80 | (codepoint & 0x3f));
+    len = 3;
+  } else {
+    dst[0] = (u8)(0xf0 | (codepoint >> 18));
+    dst[1] = (u8)(0x80 | ((codepoint >> 12) & 0x3f));
+    dst[2] = (u8)(0x80 | ((codepoint >> 6) & 0x3f));
+    dst[3] = (u8)(0x80 | (codepoint & 0x3f));
+    len = 4;
+  }
+
+  // What was written decodes back to the same.
+  const Utf8Char back = utf8_decode(bytes_make(dst, len));
+  assert(back.valid);
+  assert(back.len == len);
+  assert(back.codepoint == codepoint);
+  return len;
+}
+
+// Is `s` well formed UTF-8?
+__attribute__((unused, warn_unused_result)) static bool utf8_is_valid(Bytes s) {
+  Bytes rest = s;
+  Utf8Char c = {0};
+  // Each turn takes at least one byte.
+  for (usize i = 0; i < s.len; i++) {
+    if (!utf8_next(&rest, &c)) {
+      break;
+    }
+    if (!c.valid) {
+      return false;
+    }
+  }
+  assert(0 == rest.len);
+  return true;
+}
+
+// ---------- Text ----------
 
 __attribute__((unused, warn_unused_result)) static bool
 char_is_ascii_whitespace(u8 c) {
@@ -2416,12 +2536,18 @@ char_is_ascii_alphabetic(u8 c) {
 
 __attribute__((unused, warn_unused_result)) static u8
 char_ascii_to_lower(u8 c) {
-  return ('A' <= c && c <= 'Z') ? (u8)(c + ('a' - 'A')) : c;
+  const u8 res = ('A' <= c && c <= 'Z') ? (u8)(c + ('a' - 'A')) : c;
+  assert(!('A' <= res && res <= 'Z'));
+  // Only ASCII letters change.
+  assert(res == c || char_is_ascii_alphabetic(c));
+  return res;
 }
 
 // Rust's `trim_ascii`.
 __attribute__((unused, warn_unused_result)) static Bytes
 bytes_trim_ascii_whitespace(Bytes s) {
+  assert(s.data || 0 == s.len);
+  const Bytes original = s;
   const usize len = s.len;
   for (usize i = 0; i < len && s.len > 0; i++) {
     if (!char_is_ascii_whitespace(s.data[0])) {
@@ -2438,6 +2564,9 @@ bytes_trim_ascii_whitespace(Bytes s) {
 
   assert(0 == s.len || !char_is_ascii_whitespace(s.data[0]));
   assert(0 == s.len || !char_is_ascii_whitespace(s.data[s.len - 1]));
+  // A part of the input.
+  assert(0 == s.len || s.data >= original.data);
+  assert(0 == s.len || s.data + s.len <= original.data + original.len);
   return s;
 }
 
@@ -2452,6 +2581,7 @@ bytes_next_line(Bytes *rest, Bytes *line) {
     return false;
   }
   assert(rest->data);
+  const usize rest_len_before = rest->len;
 
   const u8 *const nl = memchr(rest->data, '\n', rest->len);
   const usize line_len = nl ? (usize)(nl - rest->data) : rest->len;
@@ -2462,11 +2592,17 @@ bytes_next_line(Bytes *rest, Bytes *line) {
     line->len -= 1;
   }
   assert(!bytes_contains_byte(*line, '\n'));
+  // Progress: at least one byte taken.
+  assert(rest->len < rest_len_before);
+  assert(line->len < rest_len_before + 1);
   return true;
 }
 
 __attribute__((unused, warn_unused_result)) static bool
 bytes_ends_with(Bytes s, Bytes suffix) {
+  assert(s.data || 0 == s.len);
+  assert(suffix.data || 0 == suffix.len);
+
   if (s.len < suffix.len) {
     return false;
   }
@@ -2476,18 +2612,28 @@ bytes_ends_with(Bytes s, Bytes suffix) {
 // Byte wise order, like `memcmp`, a prefix first.
 __attribute__((unused, warn_unused_result)) static i32 bytes_order(Bytes a,
                                                                    Bytes b) {
+  assert(a.data || 0 == a.len);
+  assert(b.data || 0 == b.len);
+
   const usize len = min(a.len, b.len);
+  i32 res = 0;
   if (len > 0) {
-    const i32 res = memcmp(a.data, b.data, len);
-    if (0 != res) {
-      return res;
-    }
+    res = memcmp(a.data, b.data, len);
   }
-  return (a.len > b.len) - (a.len < b.len);
+  if (0 == res) {
+    res = (a.len > b.len) - (a.len < b.len);
+  }
+
+  // Equal exactly when the bytes are.
+  assert((0 == res) == bytes_eq(a, b));
+  return res;
 }
 
 __attribute__((unused, warn_unused_result)) static bool
 bytes_eq_ascii_case_insensitive(Bytes a, Bytes b) {
+  assert(a.data || 0 == a.len);
+  assert(b.data || 0 == b.len);
+
   if (a.len != b.len) {
     return false;
   }
@@ -2508,6 +2654,7 @@ bytes_find_any_byte(Bytes s, const u8 *needles, usize needles_len) {
   assert(needles);
   assert(needles_len > 0);
   assert(needles_len <= 8);
+  assert(s.data || 0 == s.len);
 
   const u64 lo = 0x0101010101010101ULL;
   const u64 hi = 0x8080808080808080ULL;
@@ -2538,6 +2685,7 @@ bytes_find_any_byte(Bytes s, const u8 *needles, usize needles_len) {
     }
   }
 
+  assert(i == s.len);
   return (Find){0};
 }
 
@@ -2597,6 +2745,8 @@ platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
   }
 
   *dst = bytes_make(data, len);
+  assert(dst->len <= size);
+  assert(dst->data || 0 == dst->len);
   return (Error){.kind = ErrKindNone};
 }
 
@@ -2604,6 +2754,8 @@ platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
 __attribute__((unused, warn_unused_result)) static Error
 platform_write_file_sync(Platform *platform, Bytes path, Bytes data) {
   assert(platform);
+  assert(path.len > 0);
+  assert(data.data || 0 == data.len);
 
   i32 fd = -1;
   Error err = platform->open(platform, path,
@@ -2654,7 +2806,9 @@ __attribute__((unused, warn_unused_result)) static Sb sb_make(Arena *arena,
 
   u8 *const data = arena_alloc(arena, 1, 1, cap);
   assert(data && "oom");
-  return (Sb){.data = data, .cap = cap, .arena = arena};
+  const Sb res = {.data = data, .cap = cap, .arena = arena};
+  assert(0 == res.len);
+  return res;
 }
 
 __attribute__((unused)) static void sb_reserve(Sb *sb, usize extra) {
@@ -2667,6 +2821,7 @@ __attribute__((unused)) static void sb_reserve(Sb *sb, usize extra) {
   if (needed <= sb->cap) {
     return;
   }
+  const usize len_before = sb->len;
 
   usize new_cap = sb->cap * 2;
   if (new_cap < needed) {
@@ -2677,14 +2832,15 @@ __attribute__((unused)) static void sb_reserve(Sb *sb, usize extra) {
       sb->arena->opts & ARENA_OPTS_ALLOC_SANDWICHED_BY_GUARD_PAGES;
   if (!sandwiched && arena_extend_last(sb->arena, sb->data, sb->cap, new_cap)) {
     sb->cap = new_cap;
-    return;
+  } else {
+    u8 *const data = arena_alloc(sb->arena, 1, 1, new_cap);
+    assert(data && "oom");
+    memcpy(data, sb->data, sb->len);
+    sb->data = data;
+    sb->cap = new_cap;
   }
 
-  u8 *const data = arena_alloc(sb->arena, 1, 1, new_cap);
-  assert(data && "oom");
-  memcpy(data, sb->data, sb->len);
-  sb->data = data;
-  sb->cap = new_cap;
+  assert(sb->len == len_before);
   assert(sb->len + extra <= sb->cap);
 }
 
@@ -2696,9 +2852,13 @@ __attribute__((unused)) static void sb_append(Sb *sb, Bytes s) {
   }
   assert(s.data);
 
+  const usize len_before = sb->len;
   sb_reserve(sb, s.len);
   memcpy(sb->data + sb->len, s.data, s.len);
   sb->len += s.len;
+
+  assert(sb->len == len_before + s.len);
+  assert(sb->len <= sb->cap);
 }
 
 __attribute__((unused)) static void sb_append_cstr(Sb *sb, const char *s) {
@@ -2708,18 +2868,25 @@ __attribute__((unused)) static void sb_append_cstr(Sb *sb, const char *s) {
 
 __attribute__((unused)) static void sb_append_byte(Sb *sb, u8 c) {
   assert(sb);
+  const usize len_before = sb->len;
   sb_reserve(sb, 1);
   sb->data[sb->len] = c;
   sb->len += 1;
+
+  assert(sb->len == len_before + 1);
+  assert(sb->len <= sb->cap);
 }
 
 __attribute__((unused)) static void sb_append_usize(Sb *sb, usize n) {
   assert(sb);
   const usize digits = usize_digits_base_10(n);
+  assert(digits >= 1);
+  assert(digits <= 20);
   sb_reserve(sb, digits);
   assert(digits ==
          encode_usize_base_10(n, bytes_make(sb->data + sb->len, digits)));
   sb->len += digits;
+  assert(sb->len <= sb->cap);
 }
 
 __attribute__((unused, warn_unused_result)) static Bytes

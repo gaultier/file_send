@@ -10680,6 +10680,181 @@ static void test_otel_parse_protobuf_traces_data(void) {
   }
 }
 
+static void test_utf8_decode(void) {
+  const struct {
+    const char *input;
+    u32 codepoint;
+    u8 len;
+    bool valid;
+  } cases[] = {
+      {"a", 'a', 1, true},
+      // The ends of each length.
+      {"\xc2\x80", 0x80, 2, true},
+      {"\xdf\xbf", 0x7ff, 2, true},
+      {"\xe0\xa0\x80", 0x800, 3, true},
+      {"\xef\xbf\xbf", 0xffff, 3, true},
+      {"\xf0\x90\x80\x80", 0x10000, 4, true},
+      {"\xf4\x8f\xbf\xbf", 0x10ffff, 4, true},
+      // Around the surrogates.
+      {"\xed\x9f\xbf", 0xd7ff, 3, true},
+      {"\xee\x80\x80", 0xe000, 3, true},
+      // Malformed: the length is the maximal subpart.
+      {"\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xbf\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xc0\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xc1\xbf", UNICODE_REPLACEMENT, 1, false},
+      {"\xe0\x80\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xe0\xa0", UNICODE_REPLACEMENT, 2, false},
+      {"\xe0\xa0x", UNICODE_REPLACEMENT, 2, false},
+      {"\xed\xa0\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xf0\x80\x80\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xf0\x9f\x98", UNICODE_REPLACEMENT, 3, false},
+      {"\xf4\x90\x80\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xf5\x80\x80\x80", UNICODE_REPLACEMENT, 1, false},
+      {"\xff", UNICODE_REPLACEMENT, 1, false},
+  };
+  for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const Utf8Char c = utf8_decode(bytes_from_cstr(cases[i].input));
+    assert(cases[i].codepoint == c.codepoint);
+    assert(cases[i].len == c.len);
+    assert(cases[i].valid == c.valid);
+  }
+}
+
+static void test_utf8_encode_round_trip(void) {
+  // Every scalar value.
+  for (u32 cp = 0; cp <= UNICODE_MAX; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      continue;
+    }
+    u8 buf[UTF8_LEN_MAX] = {0};
+    const u8 len = utf8_encode(cp, buf);
+    const Utf8Char c = utf8_decode(bytes_make(buf, len));
+    assert(c.valid);
+    assert(c.len == len);
+    assert(c.codepoint == cp);
+    const Utf8Char last = utf8_decode_last(bytes_make(buf, len));
+    assert(last.valid && last.codepoint == cp && last.len == len);
+  }
+}
+
+static void test_utf8_decode_last(void) {
+  Utf8Char c = utf8_decode_last(bytes_from_cstr("a\xc3\xa9"));
+  assert(c.valid && 0xe9 == c.codepoint && 2 == c.len);
+  c = utf8_decode_last(bytes_from_cstr("a"));
+  assert(c.valid && 'a' == c.codepoint && 1 == c.len);
+  // Truncated: the same malformed sequence as when read forwards.
+  c = utf8_decode_last(bytes_from_cstr("\xe2\x82"));
+  assert(!c.valid && 2 == c.len);
+  // Too many continuation bytes: the last byte alone.
+  c = utf8_decode_last(bytes_from_cstr("\x80\x80\x80\x80\x80"));
+  assert(!c.valid && 1 == c.len);
+  c = utf8_decode_last(bytes_from_cstr("\xc3\xa9\x80"));
+  assert(!c.valid && 1 == c.len);
+}
+
+// Markus Kuhn's decoder stress test, decoded with each maximal subpart
+// replaced by U+FFFD, against what Python's decoder makes of it
+// (`testdata/UTF-8-test.replaced.txt`).
+static void test_utf8_corpus_kuhn_stress_test(void) {
+  Platform *const platform = env_platform_make();
+  Arena arena = test_arena(1 * MiB);
+  Bytes input = {0};
+  assert(ErrKindNone ==
+         platform_read_file_sync(platform,
+                                 bytes_from_cstr("testdata/UTF-8-test.txt"),
+                                 &arena, &input)
+             .kind);
+  Bytes expected = {0};
+  assert(ErrKindNone == platform_read_file_sync(
+                            platform,
+                            bytes_from_cstr("testdata/UTF-8-test.replaced.txt"),
+                            &arena, &expected)
+                            .kind);
+  assert(22781 == input.len);
+  assert(!utf8_is_valid(input));
+  assert(utf8_is_valid(expected));
+
+  u8 *const out = arena_alloc(&arena, 1, 1, input.len * 3);
+  assert(out);
+  usize out_len = 0;
+  usize codepoints = 0;
+  usize replacements = 0;
+  Bytes rest = input;
+  Utf8Char c = {0};
+  for (usize i = 0; i < input.len; i++) {
+    if (!utf8_next(&rest, &c)) {
+      break;
+    }
+    codepoints += 1;
+    replacements += !c.valid;
+    out_len += utf8_encode(c.codepoint, out + out_len);
+    assert(out_len <= input.len * 3);
+  }
+  assert(0 == rest.len);
+  assert(22591 == codepoints);
+  // Python counts 379 U+FFFD after replacing, one of them in the input.
+  assert(378 == replacements);
+  assert(bytes_eq(expected, bytes_make(out, out_len)));
+
+  // Line by line: a line is valid exactly when replacing changes nothing.
+  Bytes in_rest = input;
+  Bytes ex_rest = expected;
+  Bytes in_line = {0};
+  Bytes ex_line = {0};
+  usize lines = 0;
+  for (usize i = 0; i < input.len; i++) {
+    const bool more = bytes_next_line(&in_rest, &in_line);
+    assert(more == bytes_next_line(&ex_rest, &ex_line));
+    if (!more) {
+      break;
+    }
+    assert(utf8_is_valid(in_line) == bytes_eq(in_line, ex_line));
+    lines += 1;
+  }
+  assert(300 == lines);
+}
+
+// Markus Kuhn's demo text, valid UTF-8 in many scripts, read both ways.
+static void test_utf8_corpus_kuhn_demo(void) {
+  Platform *const platform = env_platform_make();
+  Arena arena = test_arena(1 * MiB);
+  Bytes input = {0};
+  assert(ErrKindNone ==
+         platform_read_file_sync(platform,
+                                 bytes_from_cstr("testdata/UTF-8-demo.txt"),
+                                 &arena, &input)
+             .kind);
+  assert(14058 == input.len);
+  assert(utf8_is_valid(input));
+
+  u32 *const codepoints = arena_alloc(&arena, 4, sizeof(u32), input.len);
+  assert(codepoints);
+  usize len = 0;
+  Bytes rest = input;
+  Utf8Char c = {0};
+  for (usize i = 0; i < input.len; i++) {
+    if (!utf8_next(&rest, &c)) {
+      break;
+    }
+    assert(c.valid);
+    codepoints[len] = c.codepoint;
+    len += 1;
+  }
+  // From Python's `len(text.decode())`.
+  assert(7627 == len);
+
+  // Backwards, the same characters.
+  Bytes back = input;
+  for (usize i = len; i > 0; i--) {
+    const Utf8Char last = utf8_decode_last(back);
+    assert(last.valid);
+    assert(codepoints[i - 1] == last.codepoint);
+    back.len -= last.len;
+  }
+  assert(0 == back.len);
+}
+
 static void test(const char *filter) {
   const struct {
     const char *name;
@@ -10792,6 +10967,11 @@ static void test(const char *filter) {
       {"otel_parse_protobuf_fields", test_otel_parse_protobuf_fields},
       {"otel_parse_protobuf_depth", test_otel_parse_protobuf_depth},
       {"otel_parse_protobuf_traces_data", test_otel_parse_protobuf_traces_data},
+      {"utf8_decode", test_utf8_decode},
+      {"utf8_encode_round_trip", test_utf8_encode_round_trip},
+      {"utf8_decode_last", test_utf8_decode_last},
+      {"utf8_corpus_kuhn_stress_test", test_utf8_corpus_kuhn_stress_test},
+      {"utf8_corpus_kuhn_demo", test_utf8_corpus_kuhn_demo},
   };
 
   usize run = 0;
