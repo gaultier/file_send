@@ -1326,6 +1326,7 @@ test_server_perform(TestPlatform *test_platform, PlatformCompletion *completion,
   case PlatformActionKindSendTo:
   case PlatformActionKindFileSize:
   case PlatformActionKindRemoveFile:
+  case PlatformActionKindWatch:
     break;
   }
 
@@ -2188,6 +2189,7 @@ test_peer_perform(TestPlatform *test_platform, PlatformCompletion *completion,
   case PlatformActionKindSendTo:
   case PlatformActionKindFileSize:
   case PlatformActionKindRemoveFile:
+  case PlatformActionKindWatch:
     break;
   }
 
@@ -5800,6 +5802,7 @@ test_otel_perform(TestPlatform *test_platform, PlatformCompletion *completion,
   case PlatformActionKindSendTo:
   case PlatformActionKindFileSize:
   case PlatformActionKindRemoveFile:
+  case PlatformActionKindWatch:
   default:
     assert(0 && "unexpected operation");
   }
@@ -8570,6 +8573,101 @@ test_tmp_path(char *buf, usize buf_len, const char *name) {
   return bytes_make((u8 *)buf, (usize)n);
 }
 
+// Turn the loop over batches of changes until `name` is among them, for a
+// bounded time.
+__attribute__((warn_unused_result)) static bool
+test_watch_sees(Platform *platform, PlatformWatch *watch, const char *name) {
+  assert(platform);
+  assert(watch);
+
+  const Bytes expected = bytes_from_cstr(name);
+  for (usize batch = 0; batch < 64; batch++) {
+    Bytes names[16] = {0};
+    PlatformOnce once = {0};
+    platform_once_init(&once);
+    assert(ErrKindNone == platform
+                              ->watch_async(platform, &once.completion, watch,
+                                            names, 16, platform_once_on_done)
+                              .kind);
+    // At most two seconds: a change shows in milliseconds.
+    for (usize turn = 0; turn < 20 && !once.done; turn++) {
+      assert(ErrKindNone ==
+             platform->run_for_ns(platform, 100 * Millisecond).kind);
+    }
+    assert(once.done && "no change reported");
+    assert(ErrKindNone == once.err.kind);
+    assert(once.res > 0 || once.completion.action.v.watch.overflow);
+    assert(once.res <= 16);
+    for (usize i = 0; i < once.res; i++) {
+      assert(names[i].len > 0);
+      if (bytes_eq(names[i], expected)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static void test_watch_write_file(const char *dir, const char *name,
+                                  const char *content, i32 flags) {
+  char path[512] = {0};
+  assert(snprintf(path, sizeof(path), "%s/%s", dir, name) > 0);
+  const i32 fd = open(path, O_WRONLY | O_CREAT | flags, 0600);
+  assert(fd >= 0);
+  const usize len = strlen(content);
+  assert((isize)len == write(fd, content, len));
+  assert(0 == close(fd));
+}
+
+// Every way an editor saves, as the loop reports it.
+static void test_platform_watch(void) {
+  Arena arena = test_arena(2 * MiB);
+  Platform *const platform = test_platform_real(&arena);
+
+  char dir[256] = {0};
+  const char *const tmp = getenv("TMPDIR");
+  assert(snprintf(dir, sizeof(dir), "%s/watch_test_XXXXXX",
+                  tmp ? tmp : "/tmp") > 0);
+  assert(mkdtemp(dir));
+  test_watch_write_file(dir, "a.md", "a", O_TRUNC);
+
+  PlatformWatch *watch = NULL;
+  assert(ErrKindNone ==
+         platform->watch_open(platform, bytes_from_cstr(dir), &arena, &watch)
+             .kind);
+
+  // Written in place.
+  test_watch_write_file(dir, "a.md", "b", O_APPEND);
+  assert(test_watch_sees(platform, watch, "a.md"));
+
+  // Created.
+  test_watch_write_file(dir, "b.md", "b", O_TRUNC);
+  assert(test_watch_sees(platform, watch, "b.md"));
+
+  // Replaced by a rename, as many editors save.
+  test_watch_write_file(dir, "a.md.tmp", "c", O_TRUNC);
+  char from[512] = {0};
+  char to[512] = {0};
+  assert(snprintf(from, sizeof(from), "%s/a.md.tmp", dir) > 0);
+  assert(snprintf(to, sizeof(to), "%s/a.md", dir) > 0);
+  assert(0 == rename(from, to));
+  assert(test_watch_sees(platform, watch, "a.md"));
+
+  // The file now under the name is the one followed.
+  test_watch_write_file(dir, "a.md", "d", O_APPEND);
+  assert(test_watch_sees(platform, watch, "a.md"));
+
+  // Removed.
+  char b[512] = {0};
+  assert(snprintf(b, sizeof(b), "%s/b.md", dir) > 0);
+  assert(0 == unlink(b));
+  assert(test_watch_sees(platform, watch, "b.md"));
+
+  platform->watch_close(platform, watch);
+  assert(0 == unlink(to));
+  assert(0 == rmdir(dir));
+}
+
 // The failure paths of `open`, which are the ones a caller actually has to
 // handle: they are reached through the vtable like any other caller would.
 static void test_platform_open_errors(void) {
@@ -9052,8 +9150,8 @@ static void test_platform_syscall_failures(void) {
   {
     Ipv4Addr addrs[1] = {0};
     usize addrs_len = 0;
-    const Error err = platform->dns_resolve(platform, (Bytes){0}, 80, addrs,
-                                            &addrs_len, 1);
+    const Error err =
+        platform->dns_resolve(platform, (Bytes){0}, 80, addrs, &addrs_len, 1);
     assert(ErrKindInvalidData == err.kind);
   }
 
@@ -9064,7 +9162,8 @@ static void test_platform_syscall_failures(void) {
     assert(ErrKindNone == platform->valloc(platform, page_size, &page).kind);
     assert(ErrKindNone ==
            platform->vprotect_none(platform, page, page_size).kind);
-    assert(ErrKindNone == platform->vprotect_rw(platform, page, page_size).kind);
+    assert(ErrKindNone ==
+           platform->vprotect_rw(platform, page, page_size).kind);
     page[0] = 1;
     page[page_size - 1] = 2;
     assert(1 == page[0]);
@@ -9601,6 +9700,7 @@ test_file_perform(TestPlatform *test_platform, PlatformCompletion *completion,
   case PlatformActionKindConnect:
   case PlatformActionKindSendTo:
   case PlatformActionKindRemoveFile:
+  case PlatformActionKindWatch:
     break;
   }
 
@@ -10988,6 +11088,7 @@ static void test(const char *filter) {
       {"platform_composites_mocked", test_platform_composites_mocked},
       {"error_kind_to_cstr", test_error_kind_to_cstr},
       {"platform_open_errors", test_platform_open_errors},
+      {"platform_watch", test_platform_watch},
       {"platform_file_round_trip", test_platform_file_round_trip},
       {"platform_sync", test_platform_sync},
       {"torrent_gen_torrent_file_data_oom",

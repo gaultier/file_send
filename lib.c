@@ -650,7 +650,17 @@ typedef enum {
   PlatformActionKindSendTo,
   PlatformActionKindFileSize,
   PlatformActionKindRemoveFile,
+  PlatformActionKindWatch,
 } PlatformActionKind;
+
+// The files directly in one directory, watched for changes. Made by
+// `watch_open`, read by `watch_async`, given back by `watch_close`. What is in
+// it differs per operating system.
+typedef struct PlatformWatch PlatformWatch;
+
+// How many changed names one `watch_async` reports at most, and how many files
+// one watch follows.
+#define PLATFORM_WATCH_FILES_MAX 4096
 
 typedef struct {
   PlatformActionKind kind;
@@ -679,6 +689,15 @@ typedef struct {
     struct {
       Bytes path;
     } remove_file;
+    struct {
+      PlatformWatch *watch;
+      // Filled with the names that changed, each once, borrowed until the next
+      // `watch_async` on this watch.
+      Bytes *names;
+      usize names_cap;
+      // More changed than fits, or than the kernel kept: assume any file did.
+      bool overflow;
+    } watch;
   } v;
 } PlatformAction;
 
@@ -740,6 +759,11 @@ struct Platform {
   Error (*dns_resolve)(Platform *platform, Bytes hostname, u16 port,
                        Ipv4Addr *dst_addrs, usize *dst_addrs_len,
                        usize addrs_cap);
+  // Watch the files directly in `dir`, not in its subdirectories. `*dst` lives
+  // in `arena` until `watch_close`.
+  Error (*watch_open)(Platform *platform, Bytes dir, Arena *arena,
+                      PlatformWatch **dst);
+  void (*watch_close)(Platform *platform, PlatformWatch *watch);
 
   void *ctx;
 
@@ -768,6 +792,12 @@ struct Platform {
                            i32 fd, PlatformCallback cb);
   Error (*remove_file_async)(Platform *platform, PlatformCompletion *completion,
                              Bytes path, PlatformCallback cb);
+  // Waits for files of `watch` to be created, written, renamed or removed.
+  // `res` is how many names went into `names`, at least one. Submit again for
+  // the next changes: those in between are kept by the kernel.
+  Error (*watch_async)(Platform *platform, PlatformCompletion *completion,
+                       PlatformWatch *watch, Bytes *names, usize names_cap,
+                       PlatformCallback cb);
 };
 
 typedef enum {
@@ -1575,8 +1605,8 @@ arena_init_sandwiched(Platform *platform, usize page_size, usize bytes_count,
 
   u8 *reserved = NULL;
   {
-    const Error err = platform->vreserve(
-        platform, ARENA_SANDWICHED_RESERVE_SIZE, &reserved);
+    const Error err =
+        platform->vreserve(platform, ARENA_SANDWICHED_RESERVE_SIZE, &reserved);
     if (ErrKindNone != err.kind) {
       return err;
     }
@@ -1636,10 +1666,10 @@ arena_alloc_sandwiched_with_guard_pages(Arena *arena, usize align,
          arena->platform->vprotect_rw(arena->platform, data, data_size).kind);
   // The guard page may be open: a copy of this arena may have allocated there
   // already, before being discarded.
-  assert(ErrKindNone == arena->platform
-                            ->vprotect_none(arena->platform, guard,
-                                            arena->page_size)
-                            .kind);
+  assert(
+      ErrKindNone ==
+      arena->platform->vprotect_none(arena->platform, guard, arena->page_size)
+          .kind);
 
   usize res = (usize)guard - alloc_size;
   res -= res % align;

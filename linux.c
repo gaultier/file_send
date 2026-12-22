@@ -158,6 +158,8 @@ linux_arm(PlatformLinux *platform_linux, u32 idx) {
   switch (op->completion->action.kind) {
   case PlatformActionKindRead:
   case PlatformActionKindAccept:
+  // The watch's descriptor turns readable when there are changes to read.
+  case PlatformActionKindWatch:
     events = EPOLLIN;
     break;
 
@@ -464,6 +466,26 @@ linux_remove_file_async(Platform *platform, PlatformCompletion *completion,
 }
 
 __attribute__((warn_unused_result)) static Error
+linux_watch_async(Platform *platform, PlatformCompletion *completion,
+                  PlatformWatch *watch, Bytes *names, usize names_cap,
+                  PlatformCallback cb) {
+  assert(platform);
+  assert(completion);
+  assert(cb);
+  assert(watch);
+  assert(watch->fd >= 0);
+  assert(names);
+  assert(names_cap > 0);
+
+  completion->cb = cb;
+  completion->action = (PlatformAction){
+      .kind = PlatformActionKindWatch,
+      .v.watch = {.watch = watch, .names = names, .names_cap = names_cap}};
+
+  return linux_submit((PlatformLinux *)platform, completion, watch->fd);
+}
+
+__attribute__((warn_unused_result)) static Error
 linux_platform_epoll_make(Arena *arena, Platform **dst) {
   assert(arena);
   assert(dst);
@@ -511,6 +533,7 @@ linux_platform_epoll_make(Arena *arena, Platform **dst) {
   platform_linux->platform.send_to_async = linux_send_to_async;
   platform_linux->platform.file_size_async = linux_file_size_async;
   platform_linux->platform.remove_file_async = linux_remove_file_async;
+  platform_linux->platform.watch_async = linux_watch_async;
 
   *dst = &platform_linux->platform;
 

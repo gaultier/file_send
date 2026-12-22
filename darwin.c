@@ -130,6 +130,8 @@ darwin_arm(PlatformDarwin *platform_darwin, PlatformCompletion *completion,
   switch (completion->action.kind) {
   case PlatformActionKindRead:
   case PlatformActionKindAccept:
+  // The watch's descriptor turns readable when there are changes to read.
+  case PlatformActionKindWatch:
     filter = EVFILT_READ;
     break;
 
@@ -413,6 +415,26 @@ darwin_remove_file_async(Platform *platform, PlatformCompletion *completion,
 }
 
 __attribute__((warn_unused_result)) static Error
+darwin_watch_async(Platform *platform, PlatformCompletion *completion,
+                   PlatformWatch *watch, Bytes *names, usize names_cap,
+                   PlatformCallback cb) {
+  assert(platform);
+  assert(completion);
+  assert(cb);
+  assert(watch);
+  assert(watch->fd >= 0);
+  assert(names);
+  assert(names_cap > 0);
+
+  completion->cb = cb;
+  completion->action = (PlatformAction){
+      .kind = PlatformActionKindWatch,
+      .v.watch = {.watch = watch, .names = names, .names_cap = names_cap}};
+
+  return darwin_submit((PlatformDarwin *)platform, completion, watch->fd);
+}
+
+__attribute__((warn_unused_result)) static Error
 darwin_platform_kqueue_make(Arena *arena, Platform **dst) {
   assert(arena);
   assert(dst);
@@ -445,6 +467,7 @@ darwin_platform_kqueue_make(Arena *arena, Platform **dst) {
   platform_darwin->platform.send_to_async = darwin_send_to_async;
   platform_darwin->platform.file_size_async = darwin_file_size_async;
   platform_darwin->platform.remove_file_async = darwin_remove_file_async;
+  platform_darwin->platform.watch_async = darwin_watch_async;
 
   *dst = &platform_darwin->platform;
 

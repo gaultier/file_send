@@ -724,6 +724,445 @@ unix_map_fd(Platform *platform, i32 fd, usize size, FileOpenOptions opts,
   return (Error){.kind = ErrKindNone};
 }
 
+// ---------- Watching a directory ----------
+//
+// A watch is a descriptor that turns readable when files change, so the
+// readiness backends wait on it like on a socket, and `watch_async` is one more
+// operation of their loop: no thread, and no lock. On Linux it is an inotify
+// descriptor, whose events carry the names. On Darwin it is a kqueue of its
+// own, holding one `EVFILT_VNODE` registration for the directory and one per
+// file; a kqueue turns readable when it has events, and the names are those of
+// the files the registrations are for.
+
+// Add `name` to `names` unless it is there. False when there is no room.
+__attribute__((warn_unused_result)) static bool
+unix_watch_names_add(Bytes *names, usize *names_len, usize names_cap,
+                     Bytes name) {
+  assert(names);
+  assert(names_len);
+  assert(*names_len <= names_cap);
+  assert(name.len > 0);
+
+  for (usize i = 0; i < *names_len; i++) {
+    if (bytes_eq(names[i], name)) {
+      return true;
+    }
+  }
+  if (*names_len == names_cap) {
+    return false;
+  }
+  names[*names_len] = name;
+  *names_len += 1;
+  return true;
+}
+
+// `path` as a C string, for the OS, in `arena`.
+__attribute__((warn_unused_result)) static char *
+unix_watch_path_cstr(Bytes path, Arena *arena) {
+  assert(arena);
+  assert(path.len > 0);
+  assert(!bytes_contains_byte(path, 0));
+
+  char *const res = arena_alloc(arena, 1, 1, path.len + 1);
+  if (!res) {
+    return NULL;
+  }
+  memcpy(res, path.data, path.len);
+  res[path.len] = 0;
+  return res;
+}
+
+#ifdef PLATFORM_LINUX
+#include <sys/inotify.h>
+
+// Room for many events at once: each is a header and a name of at most
+// `NAME_MAX` bytes and a terminator.
+#define UNIX_WATCH_BUF_SIZE (64 * KiB)
+
+struct PlatformWatch {
+  i32 fd;
+  // Read into by `watch_async`. The names it reports point here.
+  union {
+    struct inotify_event event;
+    u8 bytes[UNIX_WATCH_BUF_SIZE];
+  } buf;
+};
+
+// A save is a write, or a rename over the file, depending on the editor.
+#define UNIX_WATCH_INOTIFY_MASK                                                \
+  (IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE |      \
+   IN_ONLYDIR)
+
+__attribute__((warn_unused_result)) static Error
+unix_watch_open(Platform *platform, Bytes dir, Arena *arena,
+                PlatformWatch **dst) {
+  (void)platform;
+  assert(arena);
+  assert(dst);
+
+  PlatformWatch *const watch =
+      arena_alloc(arena, __alignof__(PlatformWatch), sizeof(PlatformWatch), 1);
+  char *const dir_cstr = unix_watch_path_cstr(dir, arena);
+  if (!watch || !dir_cstr) {
+    return (Error){.kind = ErrKindOOM};
+  }
+
+  // Non-blocking: an empty read answers `EAGAIN`, which the loop waits on.
+  const i32 fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (-1 == fd) {
+    return unix_error_from_errno(errno);
+  }
+  if (-1 == inotify_add_watch(fd, dir_cstr, UNIX_WATCH_INOTIFY_MASK)) {
+    const Error err = unix_error_from_errno(errno);
+    (void)close(fd);
+    return err;
+  }
+
+  watch->fd = fd;
+  *dst = watch;
+  return (Error){.kind = ErrKindNone};
+}
+
+static void unix_watch_close(Platform *platform, PlatformWatch *watch) {
+  (void)platform;
+  assert(watch);
+  assert(watch->fd >= 0);
+
+  (void)close(watch->fd);
+  watch->fd = -1;
+}
+
+// The changes the kernel has, as names. `ErrKindAgain` when there are none.
+__attribute__((warn_unused_result)) static Error
+unix_watch_read(PlatformWatch *watch, Bytes *names, usize names_cap,
+                bool *dst_overflow, usize *dst_len) {
+  assert(watch);
+  assert(watch->fd >= 0);
+  assert(names);
+  assert(names_cap > 0);
+  assert(dst_overflow);
+  assert(dst_len);
+
+  *dst_len = 0;
+  *dst_overflow = false;
+
+  const isize ret = read(watch->fd, watch->buf.bytes, sizeof(watch->buf.bytes));
+  if (-1 == ret) {
+    // A signal is no change: wait again.
+    return EINTR == errno ? (Error){.kind = ErrKindAgain}
+                          : unix_error_from_errno(errno);
+  }
+  // The kernel never hands back half an event.
+  assert(ret > 0);
+  const usize len = (usize)ret;
+  assert(len >= sizeof(struct inotify_event));
+
+  usize offset = 0;
+  const usize events_max = sizeof(watch->buf.bytes) / sizeof(watch->buf.event);
+  for (usize i = 0; i < events_max && offset < len; i++) {
+    struct inotify_event event = {0};
+    assert(offset + sizeof(event) <= len);
+    memcpy(&event, watch->buf.bytes + offset, sizeof(event));
+    const usize event_len = sizeof(event) + event.len;
+    assert(offset + event_len <= len);
+
+    if (event.mask & IN_Q_OVERFLOW) {
+      *dst_overflow = true;
+    }
+    // About the directory itself when there is no name, e.g. `IN_IGNORED`.
+    if (event.len > 0) {
+      // Padded with zeroes up to `len`.
+      const u8 *const name = watch->buf.bytes + offset + sizeof(event);
+      usize name_len = 0;
+      for (; name_len < event.len && 0 != name[name_len]; name_len++) {
+      }
+      if (name_len > 0 &&
+          !unix_watch_names_add(names, dst_len, names_cap,
+                                bytes_make((u8 *)name, name_len))) {
+        *dst_overflow = true;
+      }
+    }
+    offset += event_len;
+  }
+  assert(offset == len);
+
+  if (0 == *dst_len && !*dst_overflow) {
+    return (Error){.kind = ErrKindAgain};
+  }
+  return (Error){.kind = ErrKindNone};
+}
+#endif // PLATFORM_LINUX
+
+#ifdef PLATFORM_DARWIN
+#include <dirent.h>
+#include <sys/event.h>
+
+// One file of the directory, by name. Never moved nor removed, so its index is
+// what its registration carries, and its name stays valid for the watch's life.
+typedef struct {
+  Bytes name;
+  // `O_EVTONLY`, or -1 when the name is gone.
+  i32 fd;
+  u64 inode;
+  // The last scan that saw the name.
+  u64 scan;
+} UnixWatchFile;
+
+struct PlatformWatch {
+  // The watch's own kqueue.
+  i32 fd;
+  // `O_EVTONLY` on the directory, which tells of names added, removed or
+  // renamed in it.
+  i32 dir_fd;
+  char *dir_cstr;
+  Arena *arena;
+  u64 scan;
+  UnixWatchFile files[PLATFORM_WATCH_FILES_MAX];
+  usize files_len;
+};
+
+// What a file reports: written in place, or replaced.
+#define UNIX_WATCH_FILE_NOTES                                                  \
+  (NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE | NOTE_RENAME)
+
+// `udata` 0 is the directory, and `i + 1` is `files[i]`.
+__attribute__((warn_unused_result)) static Error
+unix_watch_register(PlatformWatch *watch, i32 fd, u32 notes, uintptr_t udata) {
+  assert(watch);
+  assert(fd >= 0);
+
+  struct kevent change = {0};
+  EV_SET(&change, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, notes, 0,
+         (void *)udata);
+  if (-1 == kevent(watch->fd, &change, 1, NULL, 0, NULL)) {
+    return unix_error_from_errno(errno);
+  }
+  return (Error){.kind = ErrKindNone};
+}
+
+// Follow every file of the directory as it is now. With `names`, those added,
+// replaced or removed since the last scan are reported.
+__attribute__((warn_unused_result)) static Error
+unix_watch_scan(PlatformWatch *watch, Bytes *names, usize *names_len,
+                usize names_cap, bool *overflow) {
+  assert(watch);
+  assert(overflow);
+
+  watch->scan += 1;
+  DIR *const dir = opendir(watch->dir_cstr);
+  if (!dir) {
+    return unix_error_from_errno(errno);
+  }
+
+  Error err = {.kind = ErrKindNone};
+  // More entries than files: `.`, `..` and subdirectories are skipped.
+  for (usize turn = 0; turn < 2 * PLATFORM_WATCH_FILES_MAX; turn++) {
+    const struct dirent *const entry = readdir(dir);
+    if (!entry) {
+      break;
+    }
+    if (DT_REG != entry->d_type) {
+      continue;
+    }
+    const Bytes name = bytes_from_cstr(entry->d_name);
+
+    usize idx = 0;
+    for (; idx < watch->files_len; idx++) {
+      if (bytes_eq(watch->files[idx].name, name)) {
+        break;
+      }
+    }
+    if (idx < watch->files_len && watch->files[idx].fd >= 0 &&
+        watch->files[idx].inode == entry->d_ino) {
+      watch->files[idx].scan = watch->scan;
+      continue;
+    }
+
+    if (idx == watch->files_len) {
+      if (watch->files_len == PLATFORM_WATCH_FILES_MAX) {
+        *overflow = true;
+        continue;
+      }
+      u8 *const copy = arena_alloc(watch->arena, 1, 1, name.len);
+      if (!copy) {
+        err = (Error){.kind = ErrKindOOM};
+        break;
+      }
+      memcpy(copy, name.data, name.len);
+      watch->files[idx] = (UnixWatchFile){
+          .name = bytes_make(copy, name.len),
+          .fd = -1,
+      };
+      watch->files_len += 1;
+    }
+
+    // New, or another file under the name: follow the new one.
+    UnixWatchFile *const file = &watch->files[idx];
+    if (file->fd >= 0) {
+      (void)close(file->fd);
+    }
+    file->fd = openat(watch->dir_fd, entry->d_name, O_EVTONLY | O_CLOEXEC);
+    file->inode = entry->d_ino;
+    file->scan = watch->scan;
+    if (file->fd >= 0) {
+      err = unix_watch_register(watch, file->fd, UNIX_WATCH_FILE_NOTES,
+                                (uintptr_t)idx + 1);
+      if (ErrKindNone != err.kind) {
+        break;
+      }
+    }
+    if (names &&
+        !unix_watch_names_add(names, names_len, names_cap, file->name)) {
+      *overflow = true;
+    }
+  }
+  (void)closedir(dir);
+  if (ErrKindNone != err.kind) {
+    return err;
+  }
+
+  // Gone since the last scan.
+  for (usize i = 0; i < watch->files_len; i++) {
+    UnixWatchFile *const file = &watch->files[i];
+    if (file->scan + 1 != watch->scan) {
+      continue;
+    }
+    if (file->fd >= 0) {
+      (void)close(file->fd);
+      file->fd = -1;
+    }
+    if (names &&
+        !unix_watch_names_add(names, names_len, names_cap, file->name)) {
+      *overflow = true;
+    }
+  }
+  return (Error){.kind = ErrKindNone};
+}
+
+static void unix_watch_close(Platform *platform, PlatformWatch *watch) {
+  (void)platform;
+  assert(watch);
+  assert(watch->fd >= 0);
+
+  for (usize i = 0; i < watch->files_len; i++) {
+    if (watch->files[i].fd >= 0) {
+      (void)close(watch->files[i].fd);
+      watch->files[i].fd = -1;
+    }
+  }
+  if (watch->dir_fd >= 0) {
+    (void)close(watch->dir_fd);
+    watch->dir_fd = -1;
+  }
+  (void)close(watch->fd);
+  watch->fd = -1;
+}
+
+__attribute__((warn_unused_result)) static Error
+unix_watch_open(Platform *platform, Bytes dir, Arena *arena,
+                PlatformWatch **dst) {
+  assert(arena);
+  assert(dst);
+
+  PlatformWatch *const watch =
+      arena_alloc(arena, __alignof__(PlatformWatch), sizeof(PlatformWatch), 1);
+  char *const dir_cstr = unix_watch_path_cstr(dir, arena);
+  if (!watch || !dir_cstr) {
+    return (Error){.kind = ErrKindOOM};
+  }
+  *watch = (PlatformWatch){
+      .fd = -1, .dir_fd = -1, .dir_cstr = dir_cstr, .arena = arena};
+
+  watch->fd = kqueue();
+  if (-1 == watch->fd) {
+    return unix_error_from_errno(errno);
+  }
+  watch->dir_fd = open(dir_cstr, O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
+  Error err = -1 == watch->dir_fd
+                  ? unix_error_from_errno(errno)
+                  : unix_watch_register(watch, watch->dir_fd, NOTE_WRITE, 0);
+  if (ErrKindNone == err.kind) {
+    bool overflow = false;
+    err = unix_watch_scan(watch, NULL, NULL, 0, &overflow);
+    // The files past the limit are not followed: changes to them go unseen.
+    if (overflow && ErrKindNone == err.kind) {
+      err = (Error){.kind = ErrKindTooManyFiles};
+    }
+  }
+  if (ErrKindNone != err.kind) {
+    unix_watch_close(platform, watch);
+    return err;
+  }
+
+  *dst = watch;
+  return (Error){.kind = ErrKindNone};
+}
+
+// How many events one read takes. The rest are there for the next one.
+#define UNIX_WATCH_EVENTS_MAX 256
+
+// The changes the kernel has, as names. `ErrKindAgain` when there are none.
+__attribute__((warn_unused_result)) static Error
+unix_watch_read(PlatformWatch *watch, Bytes *names, usize names_cap,
+                bool *dst_overflow, usize *dst_len) {
+  assert(watch);
+  assert(watch->fd >= 0);
+  assert(names);
+  assert(names_cap > 0);
+  assert(dst_overflow);
+  assert(dst_len);
+
+  *dst_len = 0;
+  *dst_overflow = false;
+
+  struct kevent events[UNIX_WATCH_EVENTS_MAX] = {0};
+  const struct timespec no_wait = {0};
+  const i32 ret =
+      kevent(watch->fd, NULL, 0, events, UNIX_WATCH_EVENTS_MAX, &no_wait);
+  if (-1 == ret) {
+    return EINTR == errno ? (Error){.kind = ErrKindAgain}
+                          : unix_error_from_errno(errno);
+  }
+  assert(ret <= UNIX_WATCH_EVENTS_MAX);
+
+  bool scan = false;
+  for (i32 i = 0; i < ret; i++) {
+    const uintptr_t udata = (uintptr_t)events[i].udata;
+    if (0 == udata) {
+      scan = true;
+      continue;
+    }
+    assert(udata <= watch->files_len);
+    UnixWatchFile *const file = &watch->files[udata - 1];
+    // Closing a descriptor drops its events, but not one taken in this read.
+    if (file->fd != (i32)events[i].ident) {
+      continue;
+    }
+    if (!unix_watch_names_add(names, dst_len, names_cap, file->name)) {
+      *dst_overflow = true;
+    }
+    // Replaced or removed: what has the name now is found by a scan.
+    if (events[i].fflags & (NOTE_DELETE | NOTE_RENAME)) {
+      (void)close(file->fd);
+      file->fd = -1;
+      scan = true;
+    }
+  }
+  if (scan) {
+    const Error err =
+        unix_watch_scan(watch, names, dst_len, names_cap, dst_overflow);
+    if (ErrKindNone != err.kind) {
+      return err;
+    }
+  }
+
+  if (0 == *dst_len && !*dst_overflow) {
+    return (Error){.kind = ErrKindAgain};
+  }
+  return (Error){.kind = ErrKindNone};
+}
+#endif // PLATFORM_DARWIN
+
 // Shared by every Unix backend built on readiness -- kqueue on Darwin, epoll on
 // Linux -- because once the multiplexer has said a descriptor is ready, what is
 // left is the same syscall either way. Only the saying differs, and that is
@@ -744,6 +1183,7 @@ unix_platform_action_can_wait(PlatformActionKind kind) {
   case PlatformActionKindAccept:
   case PlatformActionKindConnect:
   case PlatformActionKindSendTo:
+  case PlatformActionKindWatch:
     return true;
 
   case PlatformActionKindNone:
@@ -826,6 +1266,15 @@ unix_platform_perform(Platform *platform, PlatformCompletion *completion,
     err = unix_remove_file(platform, completion->action.v.remove_file.path);
     break;
 
+  case PlatformActionKindWatch: {
+    PlatformWatch *const watch = completion->action.v.watch.watch;
+    assert(watch);
+    assert(fd == watch->fd);
+    err = unix_watch_read(watch, completion->action.v.watch.names,
+                          completion->action.v.watch.names_cap,
+                          &completion->action.v.watch.overflow, &res);
+  } break;
+
   // A completion reported without an action is this code having got a slot
   // wrong, not anything the operating system could have said.
   case PlatformActionKindNone:
@@ -866,8 +1315,7 @@ unix_dns_resolve(Platform *platform, Bytes hostname, u16 port,
   assert(addrs_cap > 0);
 
   const usize max_hostname_len = 255;
-  if (!hostname.data || 0 == hostname.len ||
-      hostname.len > max_hostname_len) {
+  if (!hostname.data || 0 == hostname.len || hostname.len > max_hostname_len) {
     return (Error){.kind = ErrKindInvalidData};
   }
 
@@ -965,6 +1413,8 @@ __attribute__((warn_unused_result)) static Platform *env_platform_make(void) {
       .file_size = unix_file_size,
       .remove_file = unix_remove_file,
       .dns_resolve = unix_dns_resolve,
+      .watch_open = unix_watch_open,
+      .watch_close = unix_watch_close,
 
       .thread_create = unix_thread_create,
 
