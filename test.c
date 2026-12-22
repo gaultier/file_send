@@ -7854,6 +7854,36 @@ static void test_sb_append_usize_within_cap(void) {
 // The two appends interleaved, against the exact bytes: this is the shape
 // `torrent_make_udp_broadcast_message` builds, at a capacity with room to
 // spare, so a refusal here would be a bug and not a bound.
+static void test_sb_append_base64(void) {
+  Arena arena = test_arena(4 * KiB);
+  // The test vectors of RFC 4648, section 10.
+  const char *const cases[][2] = {
+      {"", ""},
+      {"f", "Zg=="},
+      {"fo", "Zm8="},
+      {"foo", "Zm9v"},
+      {"foob", "Zm9vYg=="},
+      {"fooba", "Zm9vYmE="},
+      {"foobar", "Zm9vYmFy"},
+  };
+  for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    Sb sb = sb_make(&arena, 1);
+    sb_append_base64(&sb, bytes_from_cstr(cases[i][0]));
+    assert(bytes_eq_cstr(sb_bytes(&sb), cases[i][1]));
+  }
+  // Every 6 bit value, and appending after what is there.
+  const u8 all[] = {0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8b, 0x30,
+                    0xd3, 0x8f, 0x41, 0x14, 0x93, 0x51, 0x55, 0x97, 0x61, 0x96,
+                    0x9b, 0x71, 0xd7, 0x9f, 0x82, 0x18, 0xa3, 0x92, 0x59, 0xa7,
+                    0xa2, 0x9a, 0xab, 0xb2, 0xdb, 0xaf, 0xc3, 0x1c, 0xb3, 0xd3,
+                    0x5d, 0xb7, 0xe3, 0x9e, 0xbb, 0xf3, 0xdf, 0xbf};
+  Sb sb = sb_make(&arena, 1);
+  sb_append_cstr(&sb, "x");
+  sb_append_base64(&sb, bytes_make((u8 *)all, sizeof(all)));
+  assert(bytes_eq_cstr(sb_bytes(&sb), "xABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk"
+                                      "lmnopqrstuvwxyz0123456789+/"));
+}
+
 static void test_sb_build(void) {
   Arena arena = test_arena(4 * KiB);
   BytesBuffer bb = {0};
@@ -11020,6 +11050,7 @@ static void test(const char *filter) {
       {"bytes_buffer_extend_within_cap", test_sb_extend_within_cap},
       {"bytes_buffer_append_usize_within_cap", test_sb_append_usize_within_cap},
       {"bytes_buffer_build", test_sb_build},
+      {"sb_append_base64", test_sb_append_base64},
       {"bencode_encode_leaves", test_bencode_encode_leaves},
       {"bencode_encode_non_ascii_bytes", test_bencode_encode_non_ascii_bytes},
       {"bencode_encode_containers", test_bencode_encode_containers},

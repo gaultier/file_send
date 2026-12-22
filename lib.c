@@ -2941,6 +2941,37 @@ __attribute__((unused)) static void sb_append_usize(Sb *sb, usize n) {
   assert(sb->len <= sb->cap);
 }
 
+// Standard base64 (RFC 4648 section 4), with padding.
+__attribute__((unused)) static void sb_append_base64(Sb *sb, Bytes src) {
+  assert(sb);
+  assert(src.data || 0 == src.len);
+  static const char alphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+  const usize len_before = sb->len;
+  const usize encoded_len = (src.len + 2) / 3 * 4;
+  sb_reserve(sb, encoded_len);
+  u8 *const out = sb->data + sb->len;
+  usize j = 0;
+  for (usize i = 0; i < src.len; i += 3) {
+    const usize left = src.len - i;
+    const u32 b0 = src.data[i];
+    const u32 b1 = left > 1 ? src.data[i + 1] : 0;
+    const u32 b2 = left > 2 ? src.data[i + 2] : 0;
+    const u32 triple = b0 << 16 | b1 << 8 | b2;
+    out[j] = (u8)alphabet[triple >> 18 & 63];
+    out[j + 1] = (u8)alphabet[triple >> 12 & 63];
+    out[j + 2] = left > 1 ? (u8)alphabet[triple >> 6 & 63] : '=';
+    out[j + 3] = left > 2 ? (u8)alphabet[triple & 63] : '=';
+    j += 4;
+  }
+  sb->len += j;
+
+  assert(j == encoded_len);
+  assert(sb->len == len_before + encoded_len);
+  assert(sb->len <= sb->cap);
+}
+
 __attribute__((unused, warn_unused_result)) static Bytes
 sb_bytes(const Sb *sb) {
   assert(sb);
