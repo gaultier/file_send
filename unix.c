@@ -242,11 +242,8 @@ unix_listen(Platform *platform, i32 fd, i32 backlog) {
   return (Error){.kind = ErrKindNone};
 }
 
-__attribute__((warn_unused_result)) static Error
-unix_open(Platform *platform, Bytes path, FileOpenOptions options, i32 *fd) {
-  (void)platform;
-  assert(fd);
-
+__attribute__((warn_unused_result)) static i32
+unix_open_flags(FileOpenOptions options) {
   i32 unix_options = 0;
   if (FileOpenOptionsReadOnly & options) {
     unix_options |= O_RDONLY;
@@ -259,6 +256,51 @@ unix_open(Platform *platform, Bytes path, FileOpenOptions options, i32 *fd) {
   if (FileOpenOptionsTruncate & options) {
     unix_options |= O_TRUNC;
   }
+  if (FileOpenOptionsNoFollow & options) {
+    unix_options |= O_NOFOLLOW;
+  }
+  if (FileOpenOptionsDirectory & options) {
+    unix_options |= O_DIRECTORY;
+  }
+  return unix_options;
+}
+
+__attribute__((warn_unused_result)) static Error
+unix_open_at(Platform *platform, i32 dir_fd, Bytes name,
+             FileOpenOptions options, i32 *dst_fd) {
+  (void)platform;
+  assert(dir_fd >= 0 || PLATFORM_FD_CWD == dir_fd);
+  assert(dst_fd);
+  // Never created: no mode.
+  assert(!(FileOpenOptionsCreate & options));
+
+  char unix_name[4096] = {0};
+  if (0 == name.len || bytes_contains_byte(name, 0)) {
+    return (Error){.kind = ErrKindInvalidData};
+  }
+  if (name.len >= sizeof(unix_name)) {
+    return (Error){.kind = ErrKindRange, .data = sizeof(unix_name) - 1};
+  }
+  memcpy(unix_name, name.data, name.len);
+
+  const i32 unix_dir = PLATFORM_FD_CWD == dir_fd ? AT_FDCWD : dir_fd;
+  i32 ret = 0;
+  do {
+    ret = openat(unix_dir, unix_name, unix_open_flags(options) | O_CLOEXEC);
+  } while (-1 == ret && EINTR == errno);
+  if (-1 == ret) {
+    return unix_error_from_errno(errno);
+  }
+  *dst_fd = ret;
+  return (Error){.kind = ErrKindNone};
+}
+
+__attribute__((warn_unused_result)) static Error
+unix_open(Platform *platform, Bytes path, FileOpenOptions options, i32 *fd) {
+  (void)platform;
+  assert(fd);
+
+  const i32 unix_options = unix_open_flags(options);
 
   // Only consulted when `O_CREAT` actually creates the file, and the process
   // umask reduces it from there, so the usual outcome is `0644`. `0666` and
@@ -1404,6 +1446,7 @@ __attribute__((warn_unused_result)) static Platform *env_platform_make(void) {
       .map_fd = unix_map_fd,
 
       .open = unix_open,
+      .open_at = unix_open_at,
       .close = unix_close,
       .read = unix_read,
       .write = unix_write,

@@ -8649,6 +8649,8 @@ static void test_encoding(void) {
   assert(!percent_decode(bytes_from_cstr("%2"), &arena, &out));
   assert(!percent_decode(bytes_from_cstr("%ff"), &arena, &out));
   assert(!percent_decode(bytes_from_cstr("%00"), &arena, &out));
+  assert(percent_decode(bytes_from_cstr(""), &arena, &out));
+  assert(0 == out.len);
 
   const Bytes original = bytes_from_cstr("abc");
   const Bytes copy = bytes_clone(original, &arena);
@@ -8659,6 +8661,74 @@ static void test_encoding(void) {
                   bytes_from_cstr("text/html; charset=utf8")));
   assert(bytes_eq(http_content_type(bytes_from_cstr("/a.b/c")),
                   bytes_from_cstr("text/plain; charset=utf8")));
+}
+
+static void test_platform_open_beneath(void) {
+  Arena arena = test_arena(1 * MiB);
+  Platform *const platform = env_platform_make();
+
+  char dir[256] = {0};
+  const char *const tmp = getenv("TMPDIR");
+  assert(snprintf(dir, sizeof(dir), "%s/beneath_test_XXXXXX",
+                  tmp ? tmp : "/tmp") > 0);
+  assert(mkdtemp(dir));
+  char path[512] = {0};
+  assert(snprintf(path, sizeof(path), "%s/sub", dir) > 0);
+  assert(0 == mkdir(path, 0700));
+  test_watch_write_file(path, "a.txt", "hello", O_TRUNC);
+  assert(snprintf(path, sizeof(path), "%s/file_link", dir) > 0);
+  assert(0 == symlink("sub/a.txt", path));
+  assert(snprintf(path, sizeof(path), "%s/dir_link", dir) > 0);
+  assert(0 == symlink("sub", path));
+
+  i32 root = -1;
+  assert(ErrKindNone ==
+         platform
+             ->open_at(platform, PLATFORM_FD_CWD, bytes_from_cstr(dir),
+                       FileOpenOptionsReadOnly | FileOpenOptionsDirectory,
+                       &root)
+             .kind);
+
+  i32 fd = -1;
+  assert(ErrKindNone ==
+         platform_open_beneath(platform, root, S("sub/a.txt"), &fd).kind);
+  Bytes content = {0};
+  assert(ErrKindNone ==
+         platform_read_fd_sync(platform, fd, &arena, &content).kind);
+  assert(bytes_eq(content, S("hello")));
+  assert(ErrKindNone == platform->close(platform, fd).kind);
+
+  // A symbolic link, last or not, and anything but plain names fail.
+  const Bytes refused[] = {
+      S("file_link"),        S("dir_link/a.txt"), S("sub/"), S("../x"),
+      S("sub/../sub/a.txt"), S("./sub/a.txt"),    S(""),     S("missing"),
+  };
+  for (usize i = 0; i < ARRAY_LEN(refused); i++) {
+    fd = -1;
+    assert(ErrKindNone !=
+           platform_open_beneath(platform, root, refused[i], &fd).kind);
+    assert(-1 == fd);
+  }
+  assert(ErrKindNone == platform->close(platform, root).kind);
+
+  // The URL side.
+  Bytes rel = {0};
+  assert(http_url_relative_path(S("/blog/sub//./a.txt?v=2#x"), S("/blog/"),
+                                &arena, &rel));
+  assert(bytes_eq(rel, S("sub/a.txt")));
+  assert(
+      http_url_relative_path(S("/blog/a%20b.png"), S("/blog/"), &arena, &rel));
+  assert(bytes_eq(rel, S("a b.png")));
+  assert(!http_url_relative_path(S("/blog/../x"), S("/blog/"), &arena, &rel));
+  assert(
+      !http_url_relative_path(S("/blog/%2e%2e/x"), S("/blog/"), &arena, &rel));
+  assert(!http_url_relative_path(S("/etc/passwd"), S("/blog/"), &arena, &rel));
+  assert(!http_url_relative_path(S("/blog/%zz"), S("/blog/"), &arena, &rel));
+  // Nothing after the prefix: no file.
+  assert(http_url_relative_path(S("/blog/"), S("/blog/"), &arena, &rel));
+  assert(0 == rel.len);
+  assert(http_url_relative_path(S("/blog/?x"), S("/blog/"), &arena, &rel));
+  assert(0 == rel.len);
 }
 
 static void test_fnv1a(void) {
@@ -11154,6 +11224,7 @@ static void test(const char *filter) {
       {"platform_open_errors", test_platform_open_errors},
       {"platform_watch", test_platform_watch},
       {"fnv1a", test_fnv1a},
+      {"platform_open_beneath", test_platform_open_beneath},
       {"encoding", test_encoding},
       {"platform_file_round_trip", test_platform_file_round_trip},
       {"platform_sync", test_platform_sync},

@@ -45,6 +45,18 @@ win32_open(Platform *platform, Bytes path, FileOpenOptions options,
   return (Error){.kind = ErrKindUnsupported};
 }
 
+__attribute__((warn_unused_result)) static Error
+win32_open_at(Platform *platform, i32 dir_fd, Bytes name,
+              FileOpenOptions options, i32 *dst_fd) {
+  (void)platform;
+  (void)dir_fd;
+  (void)name;
+  (void)options;
+  (void)dst_fd;
+
+  return (Error){.kind = ErrKindUnsupported};
+}
+
 __attribute__((warn_unused_result)) static Error win32_close(Platform *platform,
                                                              i32 fd) {
   (void)platform;
@@ -141,6 +153,7 @@ win32_dns_resolve(Platform *platform, Bytes hostname, u16 port,
 __attribute__((warn_unused_result)) static Platform *env_platform_make(void) {
   static Platform platform = {
       .open = win32_open,
+      .open_at = win32_open_at,
       .close = win32_close,
       .read = win32_read,
       .write = win32_write,

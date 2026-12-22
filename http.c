@@ -187,6 +187,59 @@ http_parse_headers(Bytes src, HttpHeader *headers, usize *headers_len,
   assert(0 && "unreachable");
 }
 
+// The relative path of plain names that a URL names under `prefix`, such as
+// `/blog/`, for `platform_open_beneath`. A query string and a fragment are
+// dropped, escapes decoded, and empty names and `.` skipped. False for `..`, or
+// another prefix, or a malformed escape.
+__attribute__((unused, warn_unused_result)) static bool
+http_url_relative_path(Bytes url, Bytes prefix, Arena *arena, Bytes *dst) {
+  assert(prefix.len > 0);
+  assert(arena);
+  assert(dst);
+
+  Bytes path = url;
+  for (usize i = 0; i < url.len; i++) {
+    if ('?' == url.data[i] || '#' == url.data[i]) {
+      path = bytes_take(url, i);
+      break;
+    }
+  }
+  if (!bytes_starts_with(path, prefix)) {
+    return false;
+  }
+  // Decoded before the names are checked: an escaped `..` is caught below.
+  Bytes rel = {0};
+  if (!percent_decode(bytes_skip(path, prefix.len), arena, &rel)) {
+    return false;
+  }
+
+  Sb sb = sb_make(arena, rel.len + 1);
+  Bytes rest = rel;
+  // Each turn takes one name and its slash, or ends.
+  for (usize turn = 0; turn <= rel.len && rest.len > 0; turn++) {
+    Bytes name = rest;
+    const Find slash = bytes_find_any_byte(rest, (const u8 *)"/", 1);
+    if (slash.found) {
+      name = bytes_take(rest, slash.idx);
+      rest = bytes_skip(rest, slash.idx + 1);
+    } else {
+      rest = (Bytes){0};
+    }
+    if (bytes_eq(name, S(".."))) {
+      return false;
+    }
+    if (0 == name.len || bytes_eq(name, S("."))) {
+      continue;
+    }
+    if (sb.len > 0) {
+      sb_append_byte(&sb, '/');
+    }
+    sb_append(&sb, name);
+  }
+  *dst = sb_bytes(&sb);
+  return true;
+}
+
 // The media type of a file, from its extension.
 __attribute__((unused, warn_unused_result)) static Bytes
 http_content_type(Bytes path) {

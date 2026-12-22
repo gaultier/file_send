@@ -636,7 +636,14 @@ typedef enum {
   FileOpenOptionsWriteOnly = 2,
   FileOpenOptionsCreate = 4,
   FileOpenOptionsTruncate = 8,
+  // Fail on a symbolic link rather than follow it.
+  FileOpenOptionsNoFollow = 16,
+  // Fail unless it is a directory.
+  FileOpenOptionsDirectory = 32,
 } FileOpenOptions;
+
+// For `open_at`: names relative to the current directory.
+#define PLATFORM_FD_CWD (-1)
 
 typedef struct {
   u32 ip;
@@ -754,6 +761,9 @@ struct Platform {
   // syscall once and returns its answer, `ErrKindAgain` included.
   Error (*open)(Platform *platform, Bytes path, FileOpenOptions options,
                 i32 *dst_fd);
+  // `name` inside the directory `dir_fd`, or `PLATFORM_FD_CWD`.
+  Error (*open_at)(Platform *platform, i32 dir_fd, Bytes name,
+                   FileOpenOptions options, i32 *dst_fd);
   Error (*close)(Platform *platform, i32 fd);
   Error (*read)(Platform *platform, i32 fd, Bytes data, usize *dst_read);
   Error (*write)(Platform *platform, i32 fd, Bytes data, usize *dst_written);
@@ -2774,24 +2784,16 @@ typedef enum {
   FileSyncKeepOpen,
 } FileSyncOptions;
 
-// Read all of `path` into `arena`.
+// Read all of the open file `fd` into `arena`. It stays open.
 __attribute__((unused, warn_unused_result)) static Error
-platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
-                        FileSyncOptions opts, Bytes *dst) {
+platform_read_fd_sync(Platform *platform, i32 fd, Arena *arena, Bytes *dst) {
   assert(platform);
-  assert(FileSyncClose == opts || FileSyncKeepOpen == opts);
+  assert(fd >= 0);
   assert(arena);
   assert(dst);
 
-  i32 fd = -1;
-  Error err = platform->open(platform, path, FileOpenOptionsReadOnly, &fd);
-  if (ErrKindNone != err.kind) {
-    return err;
-  }
-  assert(fd >= 0);
-
   usize size = 0;
-  err = platform->file_size(platform, fd, &size);
+  Error err = platform->file_size(platform, fd, &size);
   u8 *data = NULL;
   if (ErrKindNone == err.kind && size > 0) {
     data = arena_alloc(arena, 1, 1, size);
@@ -2819,20 +2821,98 @@ platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
     assert(n <= size - len);
     len += n;
   }
-
-  const Error err_close = FileSyncClose == opts ? platform->close(platform, fd)
-                                                : (Error){.kind = ErrKindNone};
   if (ErrKindNone != err.kind) {
     return err;
-  }
-  if (ErrKindNone != err_close.kind) {
-    return err_close;
   }
 
   *dst = bytes_make(data, len);
   assert(dst->len <= size);
   assert(dst->data || 0 == dst->len);
   return (Error){.kind = ErrKindNone};
+}
+
+// Read all of `path` into `arena`.
+__attribute__((unused, warn_unused_result)) static Error
+platform_read_file_sync(Platform *platform, Bytes path, Arena *arena,
+                        FileSyncOptions opts, Bytes *dst) {
+  assert(platform);
+  assert(FileSyncClose == opts || FileSyncKeepOpen == opts);
+  assert(arena);
+  assert(dst);
+
+  i32 fd = -1;
+  const Error err =
+      platform->open(platform, path, FileOpenOptionsReadOnly, &fd);
+  if (ErrKindNone != err.kind) {
+    return err;
+  }
+  assert(fd >= 0);
+
+  const Error err_read = platform_read_fd_sync(platform, fd, arena, dst);
+  const Error err_close = FileSyncClose == opts ? platform->close(platform, fd)
+                                                : (Error){.kind = ErrKindNone};
+  if (ErrKindNone != err_read.kind) {
+    return err_read;
+  }
+  return err_close;
+}
+
+// Open the file at `rel`, a relative path of plain names, inside the directory
+// `dir_fd`, for reading. Each name is opened from the one before, and a
+// symbolic link anywhere fails: the file is inside `dir_fd`.
+__attribute__((unused, warn_unused_result)) static Error
+platform_open_beneath(Platform *platform, i32 dir_fd, Bytes rel, i32 *dst_fd) {
+  assert(platform);
+  assert(dir_fd >= 0 || PLATFORM_FD_CWD == dir_fd);
+  assert(dst_fd);
+
+  if (0 == rel.len) {
+    return (Error){.kind = ErrKindInvalidData};
+  }
+  i32 dir = dir_fd;
+  Bytes rest = rel;
+  Error err = {.kind = ErrKindNone};
+  // Each turn takes one name, of at least one byte.
+  for (usize turn = 0; turn < rel.len; turn++) {
+    Bytes name = rest;
+    const Find slash = bytes_find_any_byte(rest, (const u8 *)"/", 1);
+    if (slash.found) {
+      name = bytes_take(rest, slash.idx);
+      rest = bytes_skip(rest, slash.idx + 1);
+    } else {
+      rest = (Bytes){0};
+    }
+    if (0 == name.len || bytes_eq(name, S(".")) || bytes_eq(name, S(".."))) {
+      err = (Error){.kind = ErrKindInvalidData};
+      break;
+    }
+    const bool last = !slash.found;
+    const FileOpenOptions options = FileOpenOptionsReadOnly |
+                                    FileOpenOptionsNoFollow |
+                                    (last ? 0 : FileOpenOptionsDirectory);
+    i32 fd = -1;
+    err = platform->open_at(platform, dir, name, options, &fd);
+    if (dir != dir_fd) {
+      (void)platform->close(platform, dir);
+    }
+    if (ErrKindNone != err.kind) {
+      break;
+    }
+    assert(fd >= 0);
+    dir = fd;
+    if (last) {
+      *dst_fd = fd;
+      return (Error){.kind = ErrKindNone};
+    }
+  }
+  if (ErrKindNone == err.kind) {
+    // A trailing slash: the last name was a directory.
+    err = (Error){.kind = ErrKindInvalidData};
+    if (dir != dir_fd) {
+      (void)platform->close(platform, dir);
+    }
+  }
+  return err;
 }
 
 // Replace the contents of `path` with `data`, creating it if need be.
@@ -3217,7 +3297,7 @@ percent_decode(Bytes s, Arena *arena, Bytes *dst) {
   assert(arena);
   assert(dst);
 
-  Sb sb = sb_make(arena, s.len);
+  Sb sb = sb_make(arena, s.len + 1);
   for (usize i = 0; i < s.len;) {
     const usize i_before = i;
     if ('%' != s.data[i]) {
