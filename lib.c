@@ -2414,7 +2414,8 @@ char_is_ascii_alphabetic(u8 c) {
   return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
 }
 
-__attribute__((unused, warn_unused_result)) static u8 char_ascii_to_lower(u8 c) {
+__attribute__((unused, warn_unused_result)) static u8
+char_ascii_to_lower(u8 c) {
   return ('A' <= c && c <= 'Z') ? (u8)(c + ('a' - 'A')) : c;
 }
 
@@ -2474,7 +2475,7 @@ bytes_ends_with(Bytes s, Bytes suffix) {
 
 // Byte wise order, like `memcmp`, a prefix first.
 __attribute__((unused, warn_unused_result)) static i32 bytes_order(Bytes a,
-                                                                  Bytes b) {
+                                                                   Bytes b) {
   const usize len = min(a.len, b.len);
   if (len > 0) {
     const i32 res = memcmp(a.data, b.data, len);
@@ -2633,4 +2634,97 @@ platform_write_file_sync(Platform *platform, Bytes path, Bytes data) {
     return err;
   }
   return err_close;
+}
+
+// ---------- String builder ----------
+
+// Grows inside its arena: in place when it is the last allocation, by copy
+// otherwise. Running out of memory is fatal.
+typedef struct {
+  u8 *data;
+  usize len;
+  usize cap;
+  Arena *arena;
+} Sb;
+
+__attribute__((unused, warn_unused_result)) static Sb sb_make(Arena *arena,
+                                                              usize cap) {
+  assert(arena);
+  assert(cap > 0);
+
+  u8 *const data = arena_alloc(arena, 1, 1, cap);
+  assert(data && "oom");
+  return (Sb){.data = data, .cap = cap, .arena = arena};
+}
+
+__attribute__((unused)) static void sb_reserve(Sb *sb, usize extra) {
+  assert(sb);
+  assert(sb->data);
+  assert(sb->len <= sb->cap);
+
+  usize needed = 0;
+  assert(!__builtin_add_overflow(sb->len, extra, &needed));
+  if (needed <= sb->cap) {
+    return;
+  }
+
+  usize new_cap = sb->cap * 2;
+  if (new_cap < needed) {
+    new_cap = needed;
+  }
+  // Guard pages leave no room to grow into.
+  const bool sandwiched =
+      sb->arena->opts & ARENA_OPTS_ALLOC_SANDWICHED_BY_GUARD_PAGES;
+  if (!sandwiched && arena_extend_last(sb->arena, sb->data, sb->cap, new_cap)) {
+    sb->cap = new_cap;
+    return;
+  }
+
+  u8 *const data = arena_alloc(sb->arena, 1, 1, new_cap);
+  assert(data && "oom");
+  memcpy(data, sb->data, sb->len);
+  sb->data = data;
+  sb->cap = new_cap;
+  assert(sb->len + extra <= sb->cap);
+}
+
+__attribute__((unused)) static void sb_append(Sb *sb, Bytes s) {
+  assert(sb);
+
+  if (0 == s.len) {
+    return;
+  }
+  assert(s.data);
+
+  sb_reserve(sb, s.len);
+  memcpy(sb->data + sb->len, s.data, s.len);
+  sb->len += s.len;
+}
+
+__attribute__((unused)) static void sb_append_cstr(Sb *sb, const char *s) {
+  assert(s);
+  sb_append(sb, bytes_from_cstr(s));
+}
+
+__attribute__((unused)) static void sb_append_byte(Sb *sb, u8 c) {
+  assert(sb);
+  sb_reserve(sb, 1);
+  sb->data[sb->len] = c;
+  sb->len += 1;
+}
+
+__attribute__((unused)) static void sb_append_usize(Sb *sb, usize n) {
+  assert(sb);
+  const usize digits = usize_digits_base_10(n);
+  sb_reserve(sb, digits);
+  assert(digits ==
+         encode_usize_base_10(n, bytes_make(sb->data + sb->len, digits)));
+  sb->len += digits;
+}
+
+__attribute__((unused, warn_unused_result)) static Bytes
+sb_bytes(const Sb *sb) {
+  assert(sb);
+  assert(sb->len <= sb->cap);
+  return bytes_make(sb->data, sb->len);
 }
