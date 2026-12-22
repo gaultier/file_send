@@ -8619,6 +8619,28 @@ static void test_watch_write_file(const char *dir, const char *name,
   assert(0 == close(fd));
 }
 
+static void test_fnv1a(void) {
+  // From the reference test vectors.
+  assert(0xcbf29ce484222325ULL == fnv1a(FNV1A_OFFSET, bytes_from_cstr("")));
+  assert(0xaf63dc4c8601ec8cULL == fnv1a(FNV1A_OFFSET, bytes_from_cstr("a")));
+  assert(0x85944171f73967e8ULL ==
+         fnv1a(FNV1A_OFFSET, bytes_from_cstr("foobar")));
+  // In pieces, the same.
+  assert(fnv1a(FNV1A_OFFSET, bytes_from_cstr("foobar")) ==
+         fnv1a(fnv1a(FNV1A_OFFSET, bytes_from_cstr("foo")),
+               bytes_from_cstr("bar")));
+
+  // Fields with their lengths do not run into each other.
+  assert(fnv1a_field(fnv1a_field(FNV1A_OFFSET, bytes_from_cstr("ab")),
+                     bytes_from_cstr("c")) !=
+         fnv1a_field(fnv1a_field(FNV1A_OFFSET, bytes_from_cstr("a")),
+                     bytes_from_cstr("bc")));
+  // Little endian.
+  const u8 le[] = {1, 0, 0, 0, 0, 0, 0, 0};
+  assert(fnv1a(FNV1A_OFFSET, bytes_make((u8 *)le, sizeof(le))) ==
+         fnv1a_u64(FNV1A_OFFSET, 1));
+}
+
 // Every way an editor saves, as the loop reports it.
 static void test_platform_watch(void) {
   Arena arena = test_arena(2 * MiB);
@@ -11089,6 +11111,7 @@ static void test(const char *filter) {
       {"error_kind_to_cstr", test_error_kind_to_cstr},
       {"platform_open_errors", test_platform_open_errors},
       {"platform_watch", test_platform_watch},
+      {"fnv1a", test_fnv1a},
       {"platform_file_round_trip", test_platform_file_round_trip},
       {"platform_sync", test_platform_sync},
       {"torrent_gen_torrent_file_data_oom",

@@ -2870,6 +2870,37 @@ platform_write_file_sync(Platform *platform, Bytes path, Bytes data,
   return err_close;
 }
 
+// ---------- FNV-1a ----------
+
+// 64 bits: enough to tell an input changed, not to resist an attack.
+#define FNV1A_OFFSET 0xcbf29ce484222325ULL
+#define FNV1A_PRIME 0x100000001b3ULL
+
+__attribute__((unused, warn_unused_result)) static u64 fnv1a(u64 hash,
+                                                             Bytes s) {
+  for (usize i = 0; i < s.len; i++) {
+    hash ^= s.data[i];
+    hash *= FNV1A_PRIME;
+  }
+  return hash;
+}
+
+// Little endian, the same on every machine.
+__attribute__((unused, warn_unused_result)) static u64 fnv1a_u64(u64 hash,
+                                                                 u64 n) {
+  for (usize i = 0; i < 8; i++) {
+    hash ^= (u8)(n >> (8 * i));
+    hash *= FNV1A_PRIME;
+  }
+  return hash;
+}
+
+// Its length first, so that `ab`, `c` and `a`, `bc` differ.
+__attribute__((unused, warn_unused_result)) static u64 fnv1a_field(u64 hash,
+                                                                   Bytes s) {
+  return fnv1a(fnv1a_u64(hash, s.len), s);
+}
+
 // ---------- String builder ----------
 
 // Grows inside its arena: in place when it is the last allocation, by copy
