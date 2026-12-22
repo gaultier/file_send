@@ -2303,7 +2303,7 @@ __attribute__((warn_unused_result)) static Error tlv_read(Bytes src, Tlv *dst,
 // bytes without moving it. False, and the arena untouched, if `ptr` is not the
 // last allocation or there is no room. Only for an arena without guard pages.
 __attribute__((unused, warn_unused_result)) static bool
-arena_extend_last(Arena *arena, void *ptr, usize old_len, usize new_len) {
+arena_extend_last(Arena *arena, const void *ptr, usize old_len, usize new_len) {
   assert(arena);
   assert(arena->start);
   assert(arena->start <= arena->end);
