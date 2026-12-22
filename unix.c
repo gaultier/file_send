@@ -1467,3 +1467,38 @@ __attribute__((warn_unused_result)) static Platform *env_platform_make(void) {
 
   return &platform;
 }
+
+// ---------- The running executable ----------
+
+#ifdef PLATFORM_DARWIN
+#include <mach-o/dyld.h>
+#endif
+
+// A path to the file of the running program, valid as long as `arena`. Not
+// necessarily canonical.
+__attribute__((unused, warn_unused_result)) static Error
+unix_executable_path(Arena *arena, Bytes *dst) {
+  assert(arena);
+  assert(dst);
+#ifdef PLATFORM_DARWIN
+  u32 size = 0;
+  // Only gives the size.
+  (void)_NSGetExecutablePath(NULL, &size);
+  if (0 == size) {
+    return (Error){.kind = ErrKindInvalidData};
+  }
+  char *const path = arena_alloc(arena, 1, 1, size);
+  if (!path) {
+    return (Error){.kind = ErrKindOOM};
+  }
+  if (0 != _NSGetExecutablePath(path, &size)) {
+    return (Error){.kind = ErrKindInvalidData};
+  }
+  *dst = bytes_from_cstr(path);
+#else
+  (void)arena;
+  // A link to it, which can be opened as it.
+  *dst = S("/proc/self/exe");
+#endif
+  return (Error){.kind = ErrKindNone};
+}

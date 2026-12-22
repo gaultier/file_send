@@ -8771,6 +8771,19 @@ static void test_iso8601(void) {
   }
 }
 
+static void test_executable_path(void) {
+  // The test program itself, with its debug information.
+  Arena arena = test_arena(64 * MiB);
+  Bytes path = {0};
+  assert(ErrKindNone == unix_executable_path(&arena, &path).kind);
+  assert(path.len > 0);
+  Bytes content = {0};
+  assert(ErrKindNone == platform_read_file_sync(env_platform_make(), path,
+                                                &arena, FileSyncClose, &content)
+                            .kind);
+  assert(content.len > 0);
+}
+
 static void test_fnv1a(void) {
   // From the reference test vectors.
   assert(0xcbf29ce484222325ULL == fnv1a(FNV1A_OFFSET, bytes_from_cstr("")));
@@ -11264,6 +11277,7 @@ static void test(const char *filter) {
       {"platform_open_errors", test_platform_open_errors},
       {"platform_watch", test_platform_watch},
       {"fnv1a", test_fnv1a},
+      {"executable_path", test_executable_path},
       {"iso8601", test_iso8601},
       {"platform_open_beneath", test_platform_open_beneath},
       {"encoding", test_encoding},
