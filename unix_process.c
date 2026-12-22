@@ -79,7 +79,7 @@ unix_process_wait_output(UnixProcess *process, Arena *arena, usize max_len,
 
   // Grown in place at the end of the arena, so nothing is copied.
   usize cap = min(max_len, (usize)64 * KiB);
-  u8 *data = arena_alloc(arena, 1, 1, cap);
+  u8 *const data = arena_alloc(arena, 1, 1, cap);
   usize len = 0;
   Error err = {.kind = data ? ErrKindNone : ErrKindOOM};
 
