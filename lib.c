@@ -2505,20 +2505,57 @@ utf8_encode(u32 codepoint, u8 dst[UTF8_LEN_MAX]) {
   return len;
 }
 
-// Is `s` well formed UTF-8?
-__attribute__((unused, warn_unused_result)) static bool utf8_is_valid(Bytes s) {
-  Bytes rest = s;
-  Utf8Char c = {0};
-  // Each turn takes at least one byte.
-  for (usize i = 0; i < s.len; i++) {
-    if (!utf8_next(&rest, &c)) {
+// How many bytes `s` starts with that are ASCII. SWAR, in portable C, the same
+// on x64 and arm64: 16 bytes at a time, ASCII when no high bit is set, then a
+// byte at a time for the rest. `memcpy` is a plain unaligned load.
+__attribute__((unused, warn_unused_result)) static usize
+utf8_ascii_prefix_len(Bytes s) {
+  assert(s.data || 0 == s.len);
+
+  const u64 high_bits = 0x8080808080808080ULL;
+  usize i = 0;
+  for (; i + 16 <= s.len; i += 16) {
+    u64 a = 0;
+    u64 b = 0;
+    memcpy(&a, s.data + i, sizeof(a));
+    memcpy(&b, s.data + i + 8, sizeof(b));
+    if (0 != ((a | b) & high_bits)) {
       break;
     }
+  }
+  // The rest, and the word that had a non-ASCII byte.
+  for (; i < s.len; i++) {
+    if (s.data[i] >= 0x80) {
+      break;
+    }
+  }
+
+  assert(i <= s.len);
+  assert(i == s.len || s.data[i] >= 0x80);
+  return i;
+}
+
+// Is `s` well formed UTF-8?
+__attribute__((unused, warn_unused_result)) static bool utf8_is_valid(Bytes s) {
+  assert(s.data || 0 == s.len);
+
+  // Linear: `i` only grows, by ASCII bytes or one whole character, and
+  // `utf8_decode` reads at most `UTF8_LEN_MAX` bytes. Most text is ASCII, a
+  // byte that is valid on its own: only the others go through the decoder.
+  usize i = 0;
+  for (usize turn = 0; turn < s.len && i < s.len; turn++) {
+    i += utf8_ascii_prefix_len(bytes_subslice(s, i, s.len));
+    assert(i <= s.len);
+    if (i == s.len) {
+      break;
+    }
+    const Utf8Char c = utf8_decode(bytes_subslice(s, i, s.len));
     if (!c.valid) {
       return false;
     }
+    i += c.len;
   }
-  assert(0 == rest.len);
+  assert(i == s.len);
   return true;
 }
 

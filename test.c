@@ -10756,6 +10756,72 @@ static void test_utf8_decode_last(void) {
 // Markus Kuhn's decoder stress test, decoded with each maximal subpart
 // replaced by U+FFFD, against what Python's decoder makes of it
 // (`testdata/UTF-8-test.replaced.txt`).
+static void test_utf8_ascii_prefix_len(void) {
+  // Every length and position of the first non-ASCII byte, around the 16
+  // byte words.
+  u8 buf[64] = {0};
+  for (usize len = 0; len <= sizeof(buf); len++) {
+    memset(buf, 'a', sizeof(buf));
+    assert(len == utf8_ascii_prefix_len(bytes_make(buf, len)));
+    for (usize at = 0; at < len; at++) {
+      memset(buf, 'a', sizeof(buf));
+      buf[at] = 0x80 | (u8)at;
+      assert(at == utf8_ascii_prefix_len(bytes_make(buf, len)));
+      buf[at] = 0xff;
+      assert(at == utf8_ascii_prefix_len(bytes_make(buf, len)));
+    }
+  }
+  assert(0 == utf8_ascii_prefix_len((Bytes){0}));
+}
+
+// The worst inputs for each function, large enough that anything quadratic
+// would not finish: every byte malformed, every character 4 bytes long, and a
+// non-ASCII byte every 16 so that the word loop restarts all the time.
+static void test_utf8_is_linear(void) {
+  const usize len = 8 * MiB;
+  Arena arena = test_arena(len + 1 * MiB);
+  u8 *const buf = arena_alloc(&arena, 1, 1, len);
+  assert(buf);
+  const Bytes s = bytes_make(buf, len);
+
+  memset(buf, 0x80, len);
+  assert(!utf8_is_valid(s));
+  Bytes rest = s;
+  Utf8Char c = {0};
+  usize count = 0;
+  for (usize i = 0; i < len && utf8_next(&rest, &c); i++) {
+    assert(!c.valid && 1 == c.len);
+    count += 1;
+  }
+  assert(len == count);
+  assert(!utf8_decode_last(s).valid);
+
+  for (usize i = 0; i + 4 <= len; i += 4) {
+    memcpy(buf + i, "\xf0\x9f\x98\x80", 4);
+  }
+  assert(utf8_is_valid(s));
+  rest = s;
+  count = 0;
+  for (usize i = 0; i < len && utf8_next(&rest, &c); i++) {
+    assert(c.valid && 0x1f600 == c.codepoint);
+    count += 1;
+  }
+  assert(len / 4 == count);
+  Bytes back = s;
+  for (usize i = 0; i < len && back.len > 0; i++) {
+    const Utf8Char last = utf8_decode_last(back);
+    assert(last.valid && 4 == last.len);
+    back.len -= last.len;
+  }
+  assert(0 == back.len);
+
+  for (usize i = 0; i + 16 <= len; i += 16) {
+    memset(buf + i, 'a', 14);
+    memcpy(buf + i + 14, "\xc3\xa9", 2);
+  }
+  assert(utf8_is_valid(s));
+}
+
 static void test_utf8_corpus_kuhn_stress_test(void) {
   Platform *const platform = env_platform_make();
   Arena arena = test_arena(1 * MiB);
@@ -10970,6 +11036,8 @@ static void test(const char *filter) {
       {"utf8_decode", test_utf8_decode},
       {"utf8_encode_round_trip", test_utf8_encode_round_trip},
       {"utf8_decode_last", test_utf8_decode_last},
+      {"utf8_ascii_prefix_len", test_utf8_ascii_prefix_len},
+      {"utf8_is_linear", test_utf8_is_linear},
       {"utf8_corpus_kuhn_stress_test", test_utf8_corpus_kuhn_stress_test},
       {"utf8_corpus_kuhn_demo", test_utf8_corpus_kuhn_demo},
   };
