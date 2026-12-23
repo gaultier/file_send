@@ -11238,6 +11238,156 @@ static void test_utf8_corpus_kuhn_demo(void) {
   assert(0 == back.len);
 }
 
+static void test_find_any_byte_finds_the_first_needle(void) {
+  static const u8 needles[] = {'&', '<', '>', '"'};
+  u8 s[40] = {0};
+  // Every position, in and around one 8 byte chunk, and past it.
+  for (usize len = 0; len < sizeof(s); len++) {
+    for (usize at = 0; at < len; at++) {
+      memset(s, 'a', len);
+      s[at] = '<';
+      Find find = bytes_find_any_byte(bytes_make(s, len), needles, 4);
+      assert(find.found && at == find.idx);
+      // A later needle does not hide the first one.
+      if (at + 1 < len) {
+        s[len - 1] = '"';
+        find = bytes_find_any_byte(bytes_make(s, len), needles, 4);
+        assert(find.found && at == find.idx);
+      }
+    }
+    memset(s, 'a', len);
+    assert(!bytes_find_any_byte(bytes_make(s, len), needles, 4).found);
+  }
+  // One away from a needle, and with the high bit set.
+  assert(!bytes_find_any_byte(S("%';=?!#\x80\xff\xbc\xbd"), needles, 4).found);
+  assert(!bytes_find_any_byte(S("\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80"),
+                              needles, 4)
+              .found);
+}
+
+static void test_sanitizing_escapes_exactly_the_html_specials(void) {
+  Arena arena = test_arena(1 * MiB);
+  const Bytes cases[][3] = {
+      {S_INIT(""), S_INIT(""), S_INIT("")},
+      {S_INIT("plain"), S_INIT("plain"), S_INIT("plain")},
+      {S_INIT("a<b>&\"c\"'d"), S_INIT("a&lt;b&gt;&amp;&quot;c&quot;'d"),
+       S_INIT("a&lt;b&gt;&amp;&quot;c&quot;&#39;d")},
+      {S_INIT("<<<<<<<<<<"), S_INIT("&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;"),
+       S_INIT("&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;")},
+      {S_INIT("\xc3\xa9<\xe2\x82\xac>\xf0\x9f\x98\x80&"),
+       S_INIT("\xc3\xa9&lt;\xe2\x82\xac&gt;\xf0\x9f\x98\x80&amp;"),
+       S_INIT("\xc3\xa9&lt;\xe2\x82\xac&gt;\xf0\x9f\x98\x80&amp;")},
+      {S_INIT("0123456789'"), S_INIT("0123456789'"), S_INIT("0123456789&#39;")},
+  };
+  for (usize i = 0; i < ARRAY_LEN(cases); i++) {
+    const Bytes s = cases[i][0];
+    assert(bytes_eq(html_escape(s, false, &arena), cases[i][1]));
+    assert(bytes_eq(html_escape(s, true, &arena), cases[i][2]));
+
+    // Appended after what is there.
+    Sb sb = sb_make(&arena, 1);
+    sb_append(&sb, S("prefix"));
+    sb_append_html_escaped(&sb, s, false);
+    assert(bytes_starts_with(sb_bytes(&sb), S("prefix")));
+    assert(bytes_eq(bytes_subslice(sb_bytes(&sb), 6, sb.len), cases[i][1]));
+  }
+}
+
+static void test_sha1(void) {
+  Arena arena = test_arena(1 * MiB);
+  const struct {
+    Bytes input;
+    usize repeat;
+    Bytes hex;
+  } cases[] = {
+      {S_INIT(""), 0, S_INIT("da39a3ee5e6b4b0d3255bfef95601890afd80709")},
+      {S_INIT("abc"), 1, S_INIT("a9993e364706816aba3e25717850c26c9cd0d89d")},
+      // Around the padding boundary, and over several blocks.
+      {S_INIT("a"), 55, S_INIT("c1c8bbdc22796e28c0e15163d20899b65621d65a")},
+      {S_INIT("a"), 56, S_INIT("c2db330f6083854c99d4b5bfb6e8f29f201be699")},
+      {S_INIT("a"), 64, S_INIT("0098ba824b5c16427bd7a1122a5a442a25ec644d")},
+      {S_INIT("a"), 1000, S_INIT("291e9a6c66994949b57ba5e650361e98fc36b1ba")},
+  };
+  for (usize i = 0; i < ARRAY_LEN(cases); i++) {
+    Sha1Ctx ctx = {0};
+    sha1_init(&ctx);
+    // Fed in pieces of every size, which must not matter.
+    for (usize j = 0; j < cases[i].repeat; j++) {
+      sha1_update(&ctx, cases[i].input.data, cases[i].input.len);
+    }
+    u8 digest[SHA1_DIGEST_LENGTH] = {0};
+    sha1_final(&ctx, digest);
+
+    const Bytes digits = S("0123456789abcdef");
+    Sb hex = sb_make(&arena, 2 * SHA1_DIGEST_LENGTH);
+    for (usize j = 0; j < SHA1_DIGEST_LENGTH; j++) {
+      sb_append_byte(&hex, digits.data[digest[j] >> 4]);
+      sb_append_byte(&hex, digits.data[digest[j] & 15]);
+    }
+    assert(bytes_eq(cases[i].hex, sb_bytes(&hex)));
+  }
+}
+
+static void test_trim_ascii_whitespace(void) {
+  assert(bytes_eq(bytes_trim_ascii_whitespace(S("   ")), S("")));
+  assert(bytes_eq(bytes_trim_ascii_whitespace(S(" \t a b\r\n")), S("a b")));
+  assert(bytes_eq(bytes_trim_ascii_whitespace(S("x")), S("x")));
+}
+
+static void test_uuid_v5(void) {
+  // The namespace of the blog's feed.
+  const Uuid ns = {{0x9c, 0x06, 0x5c, 0x53, 0x31, 0xbc, 0x40, 0x49, 0xa7, 0x95,
+                    0x93, 0x68, 0x02, 0xa6, 0xb1, 0xdf}};
+  u8 s[UUID_STRING_LEN] = {0};
+
+  uuid_to_string(ns, s);
+  assert(bytes_eq(bytes_make(s, UUID_STRING_LEN),
+                  S("9c065c53-31bc-4049-a795-936802a6b1df")));
+
+  // From Python's `uuid.uuid5`.
+  uuid_to_string(uuid_v5(ns, S("a.html")), s);
+  assert(bytes_eq(bytes_make(s, UUID_STRING_LEN),
+                  S("5e334bf0-655c-5f3e-a4e4-a3d708fc36a1")));
+  uuid_to_string(uuid_v5(ns, (Bytes){0}), s);
+  assert(bytes_eq(bytes_make(s, UUID_STRING_LEN),
+                  S("7e4655ac-974e-57a2-b1ea-1ad5a8851989")));
+}
+
+static void test_next_line(void) {
+  // Like Rust's `lines`: `\r\n` too, and no empty last line.
+  Bytes rest = S("a\r\n\nb\n");
+  Bytes line = {0};
+  assert(bytes_next_line(&rest, &line));
+  assert(bytes_eq(line, S("a")));
+  assert(bytes_next_line(&rest, &line));
+  assert(bytes_eq(line, S("")));
+  assert(bytes_next_line(&rest, &line));
+  assert(bytes_eq(line, S("b")));
+  assert(!bytes_next_line(&rest, &line));
+
+  rest = S("no newline");
+  assert(bytes_next_line(&rest, &line));
+  assert(bytes_eq(line, S("no newline")));
+  assert(!bytes_next_line(&rest, &line));
+}
+
+#if defined(PLATFORM_UNIX)
+static void test_an_abandoned_process_is_reaped(void) {
+  // It would write forever.
+  char *const argv[] = {(char *)"yes", NULL};
+  UnixProcess process = {0};
+  assert(ErrKindNone == unix_process_spawn(argv, &process).kind);
+  const pid_t pid = process.pid;
+  unix_process_abandon(&process);
+  assert(0 == process.pid);
+  assert(-1 == process.stdout_fd);
+  // Reaped: no such child.
+  assert(-1 == waitpid(pid, NULL, WNOHANG));
+  // Again: nothing to do.
+  unix_process_abandon(&process);
+}
+#endif
+
 static void test(const char *filter) {
   const struct {
     const char *name;
@@ -11364,6 +11514,16 @@ static void test(const char *filter) {
       {"utf8_is_linear", test_utf8_is_linear},
       {"utf8_corpus_kuhn_stress_test", test_utf8_corpus_kuhn_stress_test},
       {"utf8_corpus_kuhn_demo", test_utf8_corpus_kuhn_demo},
+      {"bytes_find_any_byte", test_find_any_byte_finds_the_first_needle},
+      {"html_escape_specials",
+       test_sanitizing_escapes_exactly_the_html_specials},
+      {"sha1", test_sha1},
+      {"bytes_trim_ascii_whitespace", test_trim_ascii_whitespace},
+      {"uuid_v5", test_uuid_v5},
+      {"bytes_next_line", test_next_line},
+#if defined(PLATFORM_UNIX)
+      {"unix_process_abandon", test_an_abandoned_process_is_reaped},
+#endif
   };
 
   usize run = 0;

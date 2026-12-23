@@ -14,6 +14,11 @@
 
 #include "otel.c"
 #include "torrent.c"
+#include "uuid.c"
+
+#ifdef PLATFORM_UNIX
+#include "unix_process.c"
+#endif
 
 #ifdef WITH_TESTS
 #include "test.c"

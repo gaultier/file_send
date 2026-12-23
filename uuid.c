@@ -24,8 +24,8 @@ __attribute__((warn_unused_result)) static bool uuid_is_rfc_variant(Uuid uuid) {
 
 // Version 5: the SHA-1 of the namespace then the name, truncated, with the
 // version and variant bits written over.
-__attribute__((warn_unused_result)) static Uuid uuid_v5(Uuid namespace_uuid,
-                                                        Bytes name) {
+__attribute__((unused, warn_unused_result)) static Uuid
+uuid_v5(Uuid namespace_uuid, Bytes name) {
   Sha1Ctx ctx = {0};
   sha1_init(&ctx);
   sha1_update(&ctx, namespace_uuid.bytes, UUID_LEN);
@@ -44,7 +44,8 @@ __attribute__((warn_unused_result)) static Uuid uuid_v5(Uuid namespace_uuid,
 }
 
 // Lowercase, hyphenated. Not NUL terminated.
-static void uuid_to_string(Uuid uuid, u8 dst[UUID_STRING_LEN]) {
+__attribute__((unused)) static void uuid_to_string(Uuid uuid,
+                                                   u8 dst[UUID_STRING_LEN]) {
   assert(dst);
 
   static const u8 hex[] = "0123456789abcdef";
