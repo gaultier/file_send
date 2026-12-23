@@ -261,6 +261,7 @@ http_content_type(Bytes path) {
       {S_INIT(".css"), S_INIT("text/css; charset=utf-8")},
       {S_INIT(".mp4"), S_INIT("video/mp4")},
       {S_INIT(".webm"), S_INIT("video/webm")},
+      {S_INIT(".webp"), S_INIT("image/webp")},
       {S_INIT(".json"), S_INIT("application/json")},
       {S_INIT(".xml"), S_INIT("application/xml")},
   };
